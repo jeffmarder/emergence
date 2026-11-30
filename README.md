@@ -8,6 +8,8 @@ few basics, review the plan, install.
 > and pull requests may not get a response. Fork it freely: the parts that still need
 > real-world testing are listed under "Not yet verified" in [DESIGN.md](DESIGN.md).
 
+![The settings menu on the live ISO's console, with the detected hardware beside it](docs/screenshots/menu.png)
+
 ## What you get
 
 **A vanilla Gentoo system**, installed the way the [Gentoo Handbook](https://wiki.gentoo.org/wiki/Handbook:AMD64)
@@ -30,6 +32,45 @@ deviates from the Handbook, DESIGN.md says why.
 - **KDE Plasma, GNOME or no desktop**
 - Sensible basics: NetworkManager, PipeWire, firmware and microcode, zram swap, fstrim, a sudo
   user, the root account locked, and a LUKS header backup to copy off the machine
+
+## What gets installed
+
+A Gentoo stage3 (`stage3-amd64-desktop-systemd`, or `stage3-amd64-systemd` without a desktop),
+switched to the matching 23.0 systemd profile (`desktop/plasma/systemd`, `desktop/gnome/systemd`
+or plain `systemd`), plus these packages and their dependencies:
+
+| When | Packages |
+|---|---|
+| Always | `gentoo-kernel-bin`, `btrfs-progs`, `dosfstools`, `snapper`, `sudo`, `networkmanager`, `zram-generator`, `gentoolkit`, `bash-completion`; `cryptsetup` if encrypted |
+| Any desktop | `pipewire`, `wireplumber`, `firefox-bin`, `flatpak`, `noto`, `noto-emoji` |
+| KDE Plasma | `plasma-meta`, `sddm`, `konsole`, `dolphin`, `kate`, `ark`, `spectacle`, `gwenview`, `okular` |
+| GNOME | `gnome`, `gdm` |
+| Depending on the hardware | `linux-firmware` and `sof-firmware` (and `intel-microcode`) except in VMs; `nvidia-drivers` for Turing or newer; `libva-intel-media-driver` for Intel graphics; `power-profiles-daemon` (and `thermald`) on laptops; `bluez`; `cups` with a desktop; `qemu-guest-agent`, `spice-vdagent` or `open-vm-tools` in VMs; `wireless-regdb` with Wi-Fi |
+
+The lists are in [`src/emergence/packages.py`](src/emergence/packages.py), and the hardware
+rules in `features()` in [`src/emergence/tuning.py`](src/emergence/tuning.py). The installer's
+Hardware section shows each of the hardware options with the reason for its default, and you
+can switch it on or off. To see exactly what an install would run, including every `emerge`
+command, use `emergence plan my.toml`. An answers file can add packages with `extra_packages`
+under `[portage]`.
+
+## Screenshots
+
+These are the real Linux console of the live ISO (in QEMU), not a terminal emulator.
+
+Long lists are pickers with a filter:
+
+![Time zone picker filtered by "new"](docs/screenshots/timezone.png)
+
+The review screen lists every step before anything is changed. Type the disk name to start:
+
+![Review screen with the summary and all 19 steps](docs/screenshots/review.png)
+
+During the install, the "Now" panel shows what is happening: the package being built, CPU, disk
+and network activity, and the busiest processes. While a package compiles from source, the log
+pane follows its build log, so a long build looks busy instead of stuck:
+
+![Install screen while mesa compiles](docs/screenshots/installing.png)
 
 ## Design
 
