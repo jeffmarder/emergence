@@ -20,6 +20,7 @@ sec-keys/openpgp-keys-gentoo-release
 # Networking (nmtui for Wi-Fi)
 net-misc/networkmanager
 
-# Console comfort
+# Console comfort (htop runs on tty2 during installs)
 media-fonts/terminus-font
 sys-apps/pciutils
+sys-process/htop

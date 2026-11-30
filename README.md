@@ -49,6 +49,9 @@ emergence install my.toml --yes    # unattended install
 emergence install my.toml --resume # continue after fixing a failure
 ```
 
+During an install, Alt+F2 shows htop and Alt+F3 the full install log (Alt+F1 returns to the
+installer); Alt+F4 and up are root shells.
+
 After installing, it is plain Gentoo: update with `emerge -avuDN @world` as usual.
 
 **Encrypted installs:** copy `/root/luks-header-backup.img` to a USB stick or another machine,

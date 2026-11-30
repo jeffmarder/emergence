@@ -216,7 +216,9 @@ while gitweb was down.
   - emergence installed into a venv at `/opt/emergence`. Textual is **not** in `::gentoo`, so it comes from PyPI at build time.
   - one dracut `--uefi` unified kernel image with `dmsquash-live` as `EFI/BOOT/BOOTX64.EFI` in a FAT image stored inside the ISO9660 volume (El Torito EFI entry plus a GPT ESP entry for USB). An image appended after the volume does not boot in OVMF: it is over El Torito's 16-bit size limit, so the size is recorded as 0, and OVMF then sizes the partition up to the end of the ISO9660 volume, which gives 0 bytes for anything appended after it
   - squashfs root and a hybrid ISO built with xorriso
-- The live system logs root in automatically on tty1, where the TUI starts, and on the serial console.
+- The live system logs root in automatically on every virtual console and on the serial console.
+  `/root/.bash_profile` starts the TUI on tty1, htop on tty2 and `tail -F` of the install log on
+  tty3; tty4 and up are plain shells.
 - If a 9p share tagged `emergence-answers` (from `vm/emvm auto/test`) or a FAT volume labelled `EMERGE_ANS` (such as a USB stick) is present, `emergence-auto.service` installs from its `answers.toml`, prints `EMERGENCE-INSTALL-RESULT: <status>` on the serial console and powers off.
 - `/usr/local/bin/emergence` is a wrapper. If a 9p share tagged `emergence-src` is present (`vm/emvm` dev mode), it runs the installer from the host checkout's `src/` instead of `/opt/emergence`. Installer changes can then be tested without rebuilding the ISO.
 
