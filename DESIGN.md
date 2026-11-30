@@ -16,7 +16,8 @@ and VM harness are written. Unit tests pass, but no real install or ISO build ha
 | `src/emergence/stage3.py` | Stage3 download + GPG/BLAKE2B/SHA512 verification |
 | `src/emergence/hw.py` | Disk listing; hardware detection (CPU, RAM, GPUs, VM, laptop, Bluetooth, Wi-Fi) |
 | `src/emergence/tuning.py` | Hardware + desktop → make.conf, CPU_FLAGS_X86, L10N, VIDEO_CARDS, hardware packages/services |
-| `src/emergence/tui/` | Textual wizard (`emergence --demo` runs it safely with a dry-run executor) |
+| `src/emergence/monitor.py` | Install activity: emerge progress from its output, CPU/network/disk/busy processes from /proc, build-log tailing |
+| `src/emergence/tui/` | Textual TUI: settings menu and editors, review, install (`emergence --demo` runs it safely with a dry-run executor) |
 | `src/emergence/target/` | Configuration files written into the new system (no scripts or units: see "Vanilla Gentoo") |
 | `iso/` | Live ISO build (podman), live overlay, live package list |
 | `vm/` | `emvm` test-VM tool (live/boot/auto/test/snapshots), boot check, answer files |
@@ -61,7 +62,7 @@ Detection reads `/proc` and `/sys` (testable against a fake root):
 - laptop: DMI chassis type or a non-peripheral battery
 - Bluetooth adapter and Wi-Fi
 
-`emergence hardware` prints the result and the settings it leads to. The TUI shows it on the "Hardware and build settings" screen.
+`emergence hardware` prints the result and the settings it leads to. The TUI shows it under "Hardware" in the settings menu.
 
 Facts measured from the binhost `Packages` index (2026-11-29) that drive the defaults:
 - The x86-64-v3 binhost builds with `CPU_FLAGS_X86` = the v3 set (mmx mmxext sse sse2 sse3 ssse3 sse4_1 sse4_2 popcnt avx avx2 f16c fma3). The x86-64 binhost uses `mmx mmxext sse sse2`.
@@ -208,6 +209,53 @@ Not adopted yet: `sys-fs/btrfsmaintenance` for scheduled scrub/balance (suggeste
 It is in the Gentoo repository but not on the binhost, and its install layout could not be checked
 while gitweb was down.
 
+## TUI
+
+- One settings menu lists every section with its current value (missing ones in yellow); the pane
+  beside it explains the highlighted section, and Enter edits it in place. "Install" lists what is
+  still missing, or leads to the review screen (summary, every plan step, type the disk name to
+  confirm) and then the install screen.
+- **Install screen**: steps on the left; on the right a "Now" panel and the log. With
+  `--quiet-build`, a source build is silent in the install log for minutes (mesa: 3.5 minutes in
+  a VM KDE install), which looks stuck. So the panel shows the package being emerged (n of m,
+  binary or compiling, how long), CPU, load, RAM, network and target-disk write rates, and the
+  busiest processes (`cc1plus ×8`), sampled from /proc every second (`monitor.py`). While a
+  package compiles, the log pane follows its `build.log` in the target (`b` switches back). After
+  3 minutes with no output, busy process, download or disk write it says the install may be
+  stuck. emerge's `>>> Jobs:` status lines are left out of the log pane (they stay in the file).
+- Each editor (`tui/editors.py`) reuses `config.validate()` for its section. Esc restores the config
+  as it was when the editor opened, since a failed save has already written into it.
+- **Keyboard comes first.** The LUKS passphrase is typed at boot with the chosen console keymap
+  (`/etc/vconsole.conf`, in the initramfs through dracut's i18n module), so the installer runs
+  `loadkeys` as soon as a keymap is picked, and the passphrase and password are typed with the
+  same layout. Changing the keymap after they were typed clears them and asks for them again:
+  the same keys would give other characters at boot.
+- Long lists (time zones, locales from `/usr/share/i18n/SUPPORTED`, console keymaps from
+  `/usr/share/keymaps/i386`) are pickers with a filter field. The live ISO has no X11 layout list,
+  so the desktop layout is derived from the console keymap (`uk` -> `gb`) and stays editable.
+- **Designed for the Linux console**, where it runs (tty1, Terminus `ter-v20b`, 128x40 under
+  QEMU's virtio-vga). Measured on the live ISO:
+  - 16 foreground colors but only 8 background colors. Textual's RGB themes are rounded to these,
+    and their subtle background shades all become black, so inputs, focus and the highlighted row
+    disappeared. The TUI uses an ANSI theme instead, and marks focus with border color and the
+    highlighted row with a magenta background.
+  - The 512-glyph font has single-line box drawing, `█ ░ ▒`, `• · ► « » … √ ×` and arrows, but no
+    half or eighth blocks (`▔▁▊▌▐▀▄`), rounded or heavy corners, `✓ ● ○ ✗ ━` or em dashes. Textual
+    draws its tall borders, buttons, checkboxes, switches, scrollbar thumbs and progress bars with
+    those, and they showed up as `-` and `#`. So `tui/widgets.py` builds everything from
+    OptionList, Input and Static: `[x]`/`(•)` lists, `solid` borders, a background-only scrollbar
+    thumb and a `█░` progress bar.
+  - `iso/overlay/etc/emergence/vtrgb` is a console palette loaded with `setvtrgb` before the TUI
+    starts: Gentoo purple (#54487a, light #a79fd1) for magenta, a real yellow instead of VGA
+    brown, and a slightly lighter black. In a terminal emulator the theme uses that terminal's palette.
+  - The kernel prints messages such as `BTRFS info (device dm-0): ...` onto the console. They
+    scrolled the screen under the TUI, which only redraws what changed, and garbled it. While the
+    TUI runs on a virtual console (not in demo mode) it sets the console log level to 3 (critical
+    messages only) through `/proc/sys/kernel/printk` and restores it on exit; everything still
+    reaches dmesg and the journal.
+- Checked by screenshotting tty1 through the QEMU monitor (`screendump`) with keys sent by
+  `sendkey`, in addition to the pilot test in `tests/test_tui.py`.
+
 ## Live ISO build
 
 - `iso/build.sh` runs `iso/build-in-container.sh` in a privileged podman `gentoo/stage3:systemd` container:
@@ -248,13 +296,14 @@ Its bugs, which we must not repeat:
 
 Verified 2026-11-29: the ISO boots in OVMF as a CD and as a USB disk; dmsquash-live with overlayfs reaches the root autologin; 9p (dev mode) and the virtio-serial log mirror work in the live system.
 
+Verified 2026-11-30: the TUI on tty1 of the live ISO (dev mode), every screen through a demo dry-run install, with the default VGA palette and with the vtrgb palette loaded by hand. Then with a rebuilt ISO: the palette loads at boot, htop runs on tty2, the log on tty3 and shells on tty4+; two real KDE + LUKS installs through the TUI (about 21 minutes each in an 8-CPU VM) with the activity panel following the mesa build (`cc1plus ×7`, its build log) and the kernel console level kept at 3.
+
 - `bootctl install` inside the chroot creates the EFI boot entry.
 - installkernel with `systemd-boot` writes `/efi/<machine-id>/<kver>/{linux,initrd}` and a loader entry (the install now fails if no entry exists).
 - `systemctl preset-all` in the chroot, and booting a read-only snapshot with `rootflags=subvol=...` from the systemd-boot editor.
 - The x86-64-v3 binhost covers the desktop package sets, and how much compiles locally (systemd at least).
 - Gentoo's snapper reads `SNAPPER_CONFIGS` from `/etc/conf.d/snapper`.
 - `snapper rollback` with this layout, end to end.
-- The Textual TUI on the raw Linux console with the Terminus font.
 
 ## Open questions
 

@@ -115,9 +115,13 @@ def cmd_install(args) -> int:
 
 
 def cmd_tui(args) -> int:
-    from .tui.app import EmergenceApp  # imported lazily: textual is only needed for the TUI
+    from .tui.app import EmergenceApp, quiet_kernel_console  # lazily: only the TUI needs textual
 
-    EmergenceApp(demo=args.demo).run()
+    if args.demo:  # changes nothing on the system, not even the console log level
+        EmergenceApp(demo=True).run()
+    else:
+        with quiet_kernel_console():
+            EmergenceApp().run()
     return 0
 
 

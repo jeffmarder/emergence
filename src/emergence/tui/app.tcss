@@ -1,78 +1,144 @@
+/* Linux-console-safe styling: ANSI colors only (8 of them as backgrounds), single-line borders
+   ("solid"), and no "tall"/"round"/"heavy" borders: the console font lacks those glyphs. */
+
 Screen {
     layout: vertical;
+    background: ansi_default;
 }
 
-#body {
-    padding: 1 2;
+#titlebar {
+    height: 1;
+    background: ansi_magenta;
+    color: ansi_bright_white;
+    padding: 0 1;
+}
+#titlebar Static { width: 1fr; }
+#titlebar #demo { width: auto; color: ansi_yellow; text-style: bold; }
+
+#intro {
+    height: auto;
+    padding: 1 2 0 2;
+}
+
+#main {
+    height: 1fr;
+    padding: 1 1 0 1;
+}
+
+#keys {
+    height: 1;
+    padding: 0 2;
+    color: ansi_bright_black;
+}
+
+/* --- menu and pane */
+
+#menu {
+    width: 40%;
+    min-width: 34;
+    max-width: 46;
+    height: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    border: solid $border-blurred;
+    border-title-color: ansi_default;
+    padding: 0 1;
+    & > .option-list--separator { color: ansi_bright_black; }
+    &:focus { border: solid $border; border-title-color: ansi_bright_magenta; }
+}
+
+#pane {
+    width: 1fr;
+    height: 1fr;
+    margin-left: 1;
+    border: solid ansi_bright_black;
+    border-title-color: ansi_default;
+    border-title-style: bold;
+    padding: 0 2;
+    &.editing { border: solid $border; border-title-color: ansi_bright_magenta; }
+}
+
+#preview-scroll { height: 1fr; }
+
+.editor { height: 1fr; }
+.editor > VerticalScroll { height: 1fr; }
+.editor Label.section { margin-top: 1; text-style: bold; }
+.editor > Picker { margin-top: 1; }
+.editor .note { margin-top: 1; }
+
+.errors {
+    height: auto;
+    color: ansi_bright_red;
+    margin-top: 1;
+}
+
+/* --- inputs and lists */
+
+Input {
+    border: solid ansi_bright_black;
+    background: ansi_default;
+    padding: 0 1;
+    &:focus { border: solid ansi_bright_magenta; background-tint: transparent; }
+    &.-invalid { border: solid ansi_red; }
+}
+
+Input.filter { max-width: 60; }
+
+OptionList {
+    border: none;
+    padding: 0;
+    background: ansi_default;
+    &:focus { border: none; background-tint: transparent; }
+    & > .option-list--option-highlighted { text-style: bold; }
+}
+
+/* Inside a picker the list shows the choice even while the filter field has focus. */
+Picker > OptionList > .option-list--option-highlighted,
+Picker > OptionList:focus > .option-list--option-highlighted {
+    color: ansi_bright_white;
+    background: ansi_magenta;
+}
+
+ChoiceList {
+    height: auto;
+    margin-top: 1;
+}
+
+/* --- review and install */
+
+.box {
+    border: solid ansi_bright_black;
+    border-title-color: ansi_default;
+    border-title-style: bold;
+    padding: 0 1;
     height: 1fr;
 }
 
-.heading {
-    text-style: bold;
-    color: $accent;
-    margin-bottom: 1;
-    padding: 0 2;
-}
+ReviewScreen #summary { width: 1fr; }
+ReviewScreen #steps { width: 1fr; margin-left: 1; }
 
-Label {
-    margin-top: 1;
-}
-
-Input {
-    margin-bottom: 0;
-}
-
-#disks {
+#confirm-box {
     height: auto;
-    max-height: 8;
+    padding: 1 2 0 2;
 }
 
-.switch-row {
+InstallScreen #steps { width: 42; }
+InstallScreen #right { width: 1fr; margin-left: 1; }
+InstallScreen #now { height: auto; }
+InstallScreen #logs { height: 1fr; }
+InstallScreen RichLog { height: 1fr; background: ansi_default; }
+
+#status {
     height: auto;
-    margin-top: 1;
-}
-
-.switch-row Label {
-    margin: 1 1;
-}
-
-#errors {
-    color: $error;
-    margin-top: 1;
-}
-
-#nav {
-    height: auto;
-    dock: bottom;
-    padding: 0 2 1 2;
-    align-horizontal: right;
-}
-
-#nav Button {
-    margin-left: 2;
-}
-
-#summary, #steps {
-    padding: 0 2;
+    padding: 1 2 0 2;
 }
 
 #progress {
+    height: 1;
     padding: 0 2;
 }
 
-#log {
-    height: 1fr;
-    border: round $panel;
-    margin: 1 2;
-}
-
-.hint {
-    color: $text-muted;
-    padding: 0 0 0 6;
-}
-
-Checkbox {
-    border: none;
-    padding: 0;
-    margin-top: 1;
+* {
+    scrollbar-size-vertical: 1;
+    scrollbar-size-horizontal: 0;
 }
