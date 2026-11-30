@@ -1,0 +1,31 @@
+# Unattended VM test: KDE Plasma on an encrypted disk.
+# The [secrets] table is only accepted with --allow-secrets-in-config (VM tests only).
+desktop = "kde"
+
+[disk]
+device = "/dev/vda"
+encrypt = true
+swapfile_gib = 2
+
+[system]
+hostname = "emergence-test"
+timezone = "UTC"
+locale = "en_US.UTF-8"
+keymap = "us"
+xkb_layout = "us"
+
+[user]
+username = "tester"
+full_name = "Test User"
+
+[portage]
+binhost = "x86-64"
+
+[boot]
+timeout = 1
+# console=ttyS0 last, so the LUKS passphrase prompt and login appear on the serial port.
+extra_cmdline = "console=tty0 console=ttyS0,115200"
+
+[secrets]
+luks_passphrase = "emergence-test-passphrase"
+user_password = "tester"

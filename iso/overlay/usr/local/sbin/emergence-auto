@@ -1,0 +1,30 @@
+#!/bin/bash
+# Unattended install for automated tests. Answers come from either
+#   - a 9p share tagged "emergence-answers" (vm/emvm auto/test), or
+#   - a FAT volume labelled EMERGE_ANS (e.g. a USB stick)
+# containing answers.toml. Without either, do nothing.
+set -uo pipefail
+
+dir=/run/emergence-answers
+found=false
+for _ in $(seq 15); do
+	if grep -qs emergence-answers /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag; then
+		mkdir -p "$dir"
+		mount -t 9p -o trans=virtio,version=9p2000.L,ro emergence-answers "$dir" && found=true
+		break
+	elif [[ -e /dev/disk/by-label/EMERGE_ANS ]]; then
+		mkdir -p "$dir"
+		mount -o ro /dev/disk/by-label/EMERGE_ANS "$dir" && found=true
+		break
+	fi
+	sleep 1
+done
+$found || exit 0
+
+touch /run/emergence-auto.active
+emergence install "$dir/answers.toml" --yes --allow-secrets-in-config
+status=$?
+# vm/emvm looks for this line on the serial console.
+echo "EMERGENCE-INSTALL-RESULT: $status"
+sync
+systemctl poweroff

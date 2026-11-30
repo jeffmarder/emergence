@@ -1,0 +1,27 @@
+# Unattended VM test, the quick one: no desktop, encrypted disk, automatic binhost choice
+# (x86-64-v3 on a v3 host CPU, with the x86-64 fallback). Covers the whole boot chain (LUKS
+# unlock in the initramfs) without the time a desktop install takes. Firmware is skipped
+# automatically in a VM; the QEMU guest agent (a ~4 minute compile) is skipped here.
+desktop = "none"
+
+[disk]
+device = "/dev/vda"
+encrypt = true
+
+[system]
+hostname = "emergence-luks"
+
+[user]
+username = "tester"
+
+[tuning]
+vm_guest = "no"
+
+[boot]
+timeout = 1
+# console=ttyS0 last, so the LUKS passphrase prompt and login appear on the serial port.
+extra_cmdline = "console=tty0 console=ttyS0,115200"
+
+[secrets]
+luks_passphrase = "emergence-test-passphrase"
+user_password = "tester"

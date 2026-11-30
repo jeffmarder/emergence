@@ -1,0 +1,352 @@
+import re
+
+import pytest
+
+from emergence import config as C
+from emergence import layout as L
+from emergence.hw import X86_64_V3, Hardware
+from emergence.plan import Call, Run, Symlink, WriteFile, build_plan, locale_gen_line, plan_secrets
+
+GIB = 1024**3
+BASE_FLAGS = {"mmx", "sse", "sse2", "pni"}
+INTEL_V3 = Hardware(cpu_vendor="intel", cpu_flags=frozenset(X86_64_V3 | BASE_FLAGS), threads=8, mem_bytes=16 * GIB)
+AMD_V2 = Hardware(cpu_vendor="amd", cpu_flags=frozenset(BASE_FLAGS | {"ssse3"}), threads=4, mem_bytes=8 * GIB)
+
+
+def cfg_for(desktop=C.Desktop.KDE, encrypt=True, swap=0, device="/dev/nvme0n1") -> C.InstallConfig:
+    cfg = C.InstallConfig()
+    cfg.disk.device = device
+    cfg.disk.encrypt = encrypt
+    cfg.disk.swapfile_gib = swap
+    cfg.desktop = desktop
+    cfg.user.username = "alice"
+    return cfg
+
+
+def actions(plan):
+    return [a for s in plan.steps for a in s.actions]
+
+
+def runs(plan):
+    return [a for a in actions(plan) if isinstance(a, Run)]
+
+
+def files(plan):
+    return {a.path: a for a in actions(plan) if isinstance(a, WriteFile)}
+
+
+def step_ids(plan):
+    return [s.id for s in plan.steps]
+
+
+def test_step_ids_unique_and_ordered():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    ids = step_ids(plan)
+    assert len(ids) == len(set(ids))
+    assert ids[0] == "preflight" and ids[-1] == "finish"
+    assert ids.index("partition") < ids.index("encrypt") < ids.index("mkfs") < ids.index("stage3")
+
+
+def test_nvme_partition_names_and_luks():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    argvs = [a.argv for a in runs(plan)]
+    assert any(a[:2] == ("cryptsetup", "luksFormat") and a[-1] == "/dev/nvme0n1p2" for a in argvs)
+    assert ("mkfs.fat", "-F", "32", "-n", "EFI", "/dev/nvme0n1p1") in argvs
+    assert any(a[0] == "mkfs.btrfs" and a[-1] == "/dev/mapper/cryptroot" for a in argvs)
+
+
+def test_luks_uses_argon2id_and_secret_stdin():
+    fmt = next(a for a in runs(build_plan(cfg_for(), INTEL_V3)) if a.argv[:2] == ("cryptsetup", "luksFormat"))
+    assert "argon2id" in fmt.argv and "luks2" in fmt.argv
+    assert fmt.stdin_secret == "luks_passphrase"
+    assert "secret:luks_passphrase" in fmt.describe()
+
+
+def test_unencrypted_plan_has_no_luks():
+    plan = build_plan(cfg_for(encrypt=False), INTEL_V3)
+    assert "encrypt" not in step_ids(plan) and "open-luks" not in step_ids(plan)
+    assert not any("cryptsetup" in a.argv for a in runs(plan))
+    cmdline = files(plan)[L.TARGET + "/etc/kernel/cmdline"].content
+    assert "rd.luks" not in cmdline
+    assert any(a[0] == "mkfs.btrfs" and a[-1] == "/dev/nvme0n1p2" for a in (r.argv for r in runs(plan)))
+
+
+def test_root_is_default_subvolume_snapshot_1():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    argvs = [a.argv for a in runs(plan)]
+    assert ("btrfs", "subvolume", "set-default", f"{L.TOPLEVEL_MNT}/@/.snapshots/1/snapshot") in argvs
+    fstab = files(plan)[L.TARGET + "/etc/fstab"].content
+    root_line = next(ln for ln in fstab.splitlines() if not ln.startswith("#") and re.search(r"\s/\s", ln))
+    assert "subvol=" not in root_line  # follows the default subvolume, so rollback works
+    assert "subvol=/@home" in fstab and "subvol=/@/.snapshots" in fstab
+    info = files(plan)[f"{L.TOPLEVEL_MNT}/@/.snapshots/1/info.xml"].content
+    assert "<num>1</num>" in info and "@@NOW_UTC@@" in info
+
+
+def test_cmdline_has_no_rootflags():
+    cmdline = files(build_plan(cfg_for(), INTEL_V3))[L.TARGET + "/etc/kernel/cmdline"].content
+    assert "rootflags" not in cmdline
+    assert cmdline.startswith(f"rd.luks.uuid={L.LUKS_UUID} root=UUID={L.BTRFS_UUID}")
+
+
+def test_extra_cmdline_appended():
+    cfg = cfg_for()
+    cfg.boot.extra_cmdline = "console=ttyS0"
+    cmdline = files(build_plan(cfg, INTEL_V3))[L.TARGET + "/etc/kernel/cmdline"].content
+    assert cmdline.strip().endswith("console=ttyS0")
+
+
+def test_placeholders_are_captured_before_use():
+    plan = build_plan(cfg_for(swap=4), INTEL_V3)
+    captured = {"NOW_UTC"}
+    for a in actions(plan):
+        text = " ".join(a.argv) if isinstance(a, Run) else a.content if isinstance(a, WriteFile) else ""
+        for name in re.findall(r"@@([A-Z0-9_]+)@@", text):
+            assert name in captured, f"@@{name}@@ used before capture in {a.describe()}"
+        if getattr(a, "capture", None):
+            captured.add(a.capture)
+
+
+def test_mount_steps_rerun_on_resume():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    rerun = {s.id for s in plan.steps if s.rerun_on_resume}
+    assert rerun == {"open-luks", "mount", "chroot-env"}
+
+
+@pytest.mark.parametrize(
+    "desktop, profile, dm, stage3",
+    [
+        (C.Desktop.KDE, "desktop/plasma/systemd", "sddm", "stage3-amd64-desktop-systemd"),
+        (C.Desktop.GNOME, "desktop/gnome/systemd", "gdm", "stage3-amd64-desktop-systemd"),
+        (C.Desktop.NONE, "23.0/systemd", None, "stage3-amd64-systemd"),
+    ],
+)
+def test_desktop_choices(desktop, profile, dm, stage3):
+    plan = build_plan(cfg_for(desktop=desktop), AMD_V2)
+    argvs = [a.argv for a in runs(plan)]
+    assert any(a[:3] == ("eselect", "profile", "set") and a[3].endswith(profile) for a in argvs)
+    enable = next(a for a in argvs if a[:2] == ("systemctl", "enable"))
+    if dm:
+        assert dm in enable
+    else:
+        assert "sddm" not in enable and "gdm" not in enable
+    fetch = next(a for a in actions(plan) if isinstance(a, Call) and a.name == "fetch_stage3")
+    assert dict(fetch.kwargs)["variant"] == stage3
+
+
+def test_microcode_and_binhost_follow_host():
+    intel = build_plan(cfg_for(), INTEL_V3)
+    amd = build_plan(cfg_for(), AMD_V2)
+    emerge_intel = [a for a in runs(intel) if "--noreplace" in a.argv][-1]  # the main package emerge
+    emerge_amd = [a for a in runs(amd) if "--noreplace" in a.argv][-1]
+    assert "sys-firmware/intel-microcode" in emerge_intel.argv
+    assert "sys-firmware/intel-microcode" not in emerge_amd.argv
+    binrepos = L.TARGET + "/etc/portage/binrepos.conf/gentoo.conf"
+    assert "/x86-64-v3/" in files(intel)[binrepos].content
+    assert "/x86-64/" in files(intel)[binrepos].content  # baseline fallback for the v3 binhost
+    assert "/x86-64/" in files(amd)[binrepos].content and "x86-64-v3" not in files(amd)[binrepos].content
+
+
+def test_binhost_override():
+    cfg = cfg_for()
+    cfg.portage.binhost = C.Binhost.X86_64
+    content = files(build_plan(cfg, INTEL_V3))[L.TARGET + "/etc/portage/binrepos.conf/gentoo.conf"].content
+    assert "/x86-64/" in content
+
+
+def test_use_flags_stay_minimal():
+    """Active package.use rules, in Handbook-named files, are only what the setup needs."""
+    plan = build_plan(cfg_for(), INTEL_V3)
+    pu = L.TARGET + "/etc/portage/package.use/"
+    found = {path[len(pu):]: [ln for ln in w.content.splitlines() if ln and not ln.startswith("#")]
+             for path, w in files(plan).items() if path.startswith(pu)}
+    assert found == {
+        "00cpu-flags": ["*/* CPU_FLAGS_X86: avx avx2 f16c fma3 mmx mmxext popcnt sse sse2 sse3 sse4_1 sse4_2 ssse3"],
+        "systemd-boot": ["sys-apps/systemd boot", "sys-kernel/installkernel systemd systemd-boot"],
+        "installkernel": ["sys-kernel/installkernel dracut"],
+        "networkmanager": ["net-wireless/wpa_supplicant dbus"],
+        "cryptsetup": ["sys-apps/systemd cryptsetup"],
+    }
+    assert "cryptsetup" not in {p.rsplit("/", 1)[-1] for p in files(build_plan(cfg_for(encrypt=False), INTEL_V3))}
+    make_conf = files(plan)[L.TARGET + "/etc/portage/make.conf"]
+    assert make_conf.append
+    assert "CPU_FLAGS_X86=" not in make_conf.content and "VIDEO_CARDS=" not in make_conf.content
+    assert 'USE="${USE} dist-kernel networkmanager"' in make_conf.content
+
+
+def test_swapfile_only_when_requested():
+    no_swap = build_plan(cfg_for(swap=0), INTEL_V3)
+    swap = build_plan(cfg_for(swap=8), INTEL_V3)
+    assert not any("mkswapfile" in a.argv for a in runs(no_swap))
+    mk = next(a for a in runs(swap) if "mkswapfile" in a.argv)
+    assert "8g" in mk.argv
+    assert any(a.argv[:2] == ("chattr", "+C") for a in runs(swap))
+    assert "/swap/swapfile" in files(swap)[L.TARGET + "/etc/fstab"].content
+
+
+def test_user_password_paths():
+    cfg = cfg_for()
+    plan = build_plan(cfg, INTEL_V3)
+    chpasswd = next(a for a in runs(plan) if a.argv == ("chpasswd",))
+    assert chpasswd.chroot and chpasswd.stdin_secret == "user_chpasswd"
+    cfg.user.password_hash = "$6$abc$def"
+    plan = build_plan(cfg, INTEL_V3)
+    assert ("usermod", "--password", "$6$abc$def", "alice") in [a.argv for a in runs(plan)]
+    assert any(a.argv == ("passwd", "--lock", "root") for a in runs(plan))
+
+
+def test_plan_secrets():
+    cfg = cfg_for()
+    s = plan_secrets(cfg, C.Secrets(luks_passphrase="pass phrase", user_password="pw"))
+    assert s == {"luks_passphrase": "pass phrase", "user_chpasswd": "alice:pw\n"}
+
+
+def test_installed_system_is_vanilla():
+    """No scripts, wrappers or units of ours on the installed system: configuration only."""
+    paths = files(build_plan(cfg_for(), INTEL_V3))
+    for path, w in paths.items():
+        assert "/usr/local/" not in path and "/etc/systemd/system/" not in path, path
+        assert "/etc/kernel/install.d/" not in path, path
+        assert not w.content.startswith("#!"), f"{path} is a script"
+        assert "emergence" not in w.content.lower(), f"{path} mentions the installer"
+    assert paths[L.TARGET + "/etc/sudoers.d/10-wheel"].mode == 0o440
+    dracut = paths[L.TARGET + "/etc/dracut.conf.d/local.conf"].content
+    assert 'hostonly_cmdline="no"' in dracut and 'add_dracutmodules+=" crypt dm rootfs-block "' in dracut
+    assert "editor yes" in paths[L.TARGET + "/efi/loader/loader.conf"].content
+
+
+def test_handbook_steps():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    argvs = [a.argv for a in runs(plan)]
+    # chroot commands run through /etc/profile (Handbook: chroot, then source /etc/profile)
+    # -- see test_executor; here: presets, then networkd off, then our services
+    preset = argvs.index(("systemctl", "preset-all", "--preset-mode=enable-only"))
+    disable = next(i for i, a in enumerate(argvs) if a[:2] == ("systemctl", "disable"))
+    enable = next(i for i, a in enumerate(argvs) if a[:2] == ("systemctl", "enable"))
+    assert preset < disable < enable and "systemd-networkd.service" in argvs[disable]
+    assert "NetworkManager" in argvs[enable]
+    assert ("emerge", "--depclean") in argvs
+    useradd = next(a for a in argvs if a[0] == "useradd")
+    assert "users,wheel,audio,video" in useradd
+    links = {a.path: a.target for a in actions(plan) if isinstance(a, Symlink)}
+    assert links[L.TARGET + "/etc/cmdline.d/00-installkernel.conf"] == "/etc/kernel/cmdline"
+    # verify a boot entry before unmounting; Handbook unmount order
+    finish = [a.argv for a in next(s for s in plan.steps if s.id == "finish").actions if isinstance(a, Run)]
+    assert ("bootctl", "--esp-path=/efi", "list") in finish
+    lazy = [a for a in finish if a[:2] == ("umount", "--lazy")]
+    assert [a[2] for a in lazy] == [L.TARGET + "/dev/shm", L.TARGET + "/dev/pts", L.TARGET + "/dev"]
+    assert finish.index(lazy[-1]) < finish.index(("umount", "--recursive", L.TARGET))
+    calls = [a.name for a in next(s for s in plan.steps if s.id == "finish").actions if isinstance(a, Call)]
+    assert "stop_chroot_processes" in calls  # regression: a leftover daemon kept cryptroot busy
+    fstab = files(plan)[L.TARGET + "/etc/fstab"].content
+    assert "umask=0077" in fstab
+
+
+def test_luks_header_backup_only_when_encrypted():
+    enc = [a.argv for a in runs(build_plan(cfg_for(encrypt=True), INTEL_V3))]
+    assert any(a[:2] == ("cryptsetup", "luksHeaderBackup") for a in enc)
+    plain = [a.argv for a in runs(build_plan(cfg_for(encrypt=False), INTEL_V3))]
+    assert not any(a[:2] == ("cryptsetup", "luksHeaderBackup") for a in plain)
+
+
+def test_describe_never_leaks_secrets():
+    text = build_plan(cfg_for(), INTEL_V3).describe()
+    assert "secret:luks_passphrase" in text
+
+
+@pytest.mark.parametrize(
+    "locale, line",
+    [("en_US.UTF-8", "en_US.UTF-8 UTF-8"), ("de_DE.UTF-8@euro", "de_DE.UTF-8@euro UTF-8"),
+     ("ja_JP", "ja_JP UTF-8")],
+)
+def test_locale_gen_line(locale, line):
+    assert locale_gen_line(locale) == line
+
+
+def test_make_conf_optimizes_local_builds():
+    content = files(build_plan(cfg_for(), INTEL_V3))[L.TARGET + "/etc/portage/make.conf"].content
+    assert 'COMMON_FLAGS="-march=native -O2 -pipe"' in content
+    # CFLAGS must be re-set after COMMON_FLAGS: make.conf expands variables where they are used.
+    assert content.index("COMMON_FLAGS=") < content.index('CFLAGS="${COMMON_FLAGS}"')
+    assert 'MAKEOPTS="-j8 -l9"' in content  # Handbook: load slightly above the thread count
+
+
+def test_hardware_features_add_packages_services_and_licenses():
+    laptop = Hardware(cpu_vendor="intel", cpu_flags=INTEL_V3.cpu_flags, threads=8, mem_bytes=16 * GIB,
+                      gpus=(hw_gpu("nvidia", 0x2684),), has_battery=True, has_bluetooth=True)
+    plan = build_plan(cfg_for(), laptop)
+    emerge = [a for a in runs(plan) if "--noreplace" in a.argv][-1].argv  # the main package emerge
+    enable = next(a for a in runs(plan) if a.argv[:2] == ("systemctl", "enable")).argv
+    for pkg in ("x11-drivers/nvidia-drivers", "sys-power/power-profiles-daemon", "sys-power/thermald",
+                "net-wireless/bluez", "net-print/cups"):
+        assert pkg in emerge
+    for svc in ("power-profiles-daemon", "thermald", "bluetooth", "cups.socket"):
+        assert svc in enable
+    assert "NVIDIA-2025" in files(plan)[L.TARGET + "/etc/portage/package.license/nvidia"].content
+
+
+def test_plain_desktop_has_no_optional_hardware():
+    plan = build_plan(cfg_for(desktop=C.Desktop.NONE), AMD_V2)
+    emerge = [a for a in runs(plan) if "--noreplace" in a.argv][-1].argv  # the main package emerge
+    assert "net-wireless/bluez" not in emerge and "net-print/cups" not in emerge
+    assert L.TARGET + "/etc/portage/package.license" not in files(plan)
+
+
+def test_v3_binhost_on_old_cpu_is_rejected():
+    from emergence.tuning import TuningError
+
+    cfg = cfg_for()
+    cfg.portage.binhost = C.Binhost.X86_64_V3
+    with pytest.raises(TuningError, match="x86-64-v3"):
+        build_plan(cfg, AMD_V2)
+
+
+def hw_gpu(vendor, device):
+    from emergence.hw import Gpu
+
+    return Gpu(vendor, device)
+
+
+def test_target_uses_systemd_resolved():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    finish = next(s for s in plan.steps if s.id == "finish")
+    links = [a for a in finish.actions if isinstance(a, Symlink)]
+    assert [(a.path, a.target) for a in links] == [
+        (L.TARGET + "/etc/resolv.conf", "../run/systemd/resolve/stub-resolv.conf")]
+    enable = next(a for a in actions(plan) if isinstance(a, Run) and a.argv[:2] == ("systemctl", "enable"))
+    assert "systemd-resolved" in enable.argv
+    # on --resume, chroot-env must not write through that (dangling) symlink
+    cp = next(a for a in actions(plan) if isinstance(a, Run) and a.argv[0] == "cp" and "/etc/resolv.conf" in a.argv)
+    assert "--remove-destination" in cp.argv
+
+
+def test_initramfs_prerequisites_install_before_the_kernel():
+    """Regression: in one emerge, portage merged the kernel before btrfs-progs and dracut failed."""
+    plan = build_plan(cfg_for(), INTEL_V3)  # encrypted, Intel CPU
+    step = next(s for s in plan.steps if s.id == "packages")
+    first, main = [a.argv for a in step.actions if isinstance(a, Run) and "--noreplace" in a.argv]
+    pre = set(first[first.index("--noreplace") + 1:])
+    # Only what dracut executes. Regression (2nd VM run): with USE=dist-kernel, linux-firmware
+    # depends on virtual/dist-kernel, so listing firmware here pulled the kernel in again.
+    assert pre == {"sys-fs/btrfs-progs", "sys-fs/cryptsetup"}
+    assert "sys-kernel/gentoo-kernel-bin" not in pre and "sys-kernel/gentoo-kernel-bin" in main
+    assert pre <= set(main)  # still recorded in @world by the main emerge
+
+
+def test_getuto_is_retried_from_a_clean_keyring():
+    """Regression: getuto's subkey fallback can die with SIGPIPE (exit 141) intermittently."""
+    from emergence.plan import GETUTO_RETRY
+
+    argvs = [a.argv for a in runs(build_plan(cfg_for(), INTEL_V3))]
+    assert ("sh", "-c", GETUTO_RETRY) in argvs
+    assert "rm -rf /etc/portage/gnupg" in GETUTO_RETRY and "getuto && exit 0" in GETUTO_RETRY
+
+
+def test_target_mounts_are_private():
+    """Regression: mounts propagated into sandboxed services' namespaces kept cryptroot busy."""
+    argvs = [a.argv for a in runs(build_plan(cfg_for(), INTEL_V3))]
+    for path in (L.TARGET, L.TOPLEVEL_MNT):
+        bind = argvs.index(("mount", "--bind", path, path))
+        private = argvs.index(("mount", "--make-private", path))
+        first_real = next(i for i, a in enumerate(argvs) if a[:2] == ("mount", "-o") and a[-1] == path)
+        assert bind < private < first_real

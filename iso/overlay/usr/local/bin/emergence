@@ -1,0 +1,18 @@
+#!/bin/bash
+# Live ISO entry point for the installer.
+#
+# In a test VM started by `vm/emvm` (dev mode), the host checkout's src/ is shared over 9p
+# with the tag "emergence-src". If present, run that code instead of the copy built into the
+# ISO, so installer changes can be tested without rebuilding the ISO.
+src=/run/emergence-src
+
+if [[ ! -d $src/emergence ]] && grep -qs emergence-src /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag; then
+	mkdir -p "$src"
+	mount -t 9p -o trans=virtio,version=9p2000.L,ro emergence-src "$src" 2>/dev/null || true
+fi
+
+if [[ -d $src/emergence ]]; then
+	echo "emergence: dev mode, running the installer source shared from the host" >&2
+	export PYTHONPATH=$src PYTHONDONTWRITEBYTECODE=1
+fi
+exec /opt/emergence/bin/python -m emergence "$@"

@@ -1,0 +1,6 @@
+# Live ISO USE changes (keep minimal; each one means a local build instead of a binary package).
+
+# systemd-boot's EFI stub, used by `dracut --uefi` to build the live unified kernel image.
+sys-apps/systemd boot
+# The build makes its own live initramfs; skip the default hostonly one.
+sys-kernel/gentoo-kernel-bin -initramfs

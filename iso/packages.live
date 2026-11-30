@@ -1,0 +1,25 @@
+# Packages on the live ISO, on top of stage3-amd64-systemd. Everything the installer runs
+# must be here: it never installs tools at runtime.
+
+# Kernel, firmware, early microcode, live initramfs
+sys-kernel/gentoo-kernel-bin
+sys-kernel/linux-firmware
+sys-firmware/sof-firmware
+sys-firmware/intel-microcode
+sys-kernel/dracut
+
+# Disk tools used by the installer (wipefs/lsblk/findmnt come from util-linux, chattr from e2fsprogs)
+sys-apps/gptfdisk
+sys-fs/btrfs-progs
+sys-fs/cryptsetup
+sys-fs/dosfstools
+
+# Stage3 verification
+sec-keys/openpgp-keys-gentoo-release
+
+# Networking (nmtui for Wi-Fi)
+net-misc/networkmanager
+
+# Console comfort
+media-fonts/terminus-font
+sys-apps/pciutils

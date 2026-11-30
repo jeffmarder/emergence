@@ -1,0 +1,22 @@
+# Unattended VM test: minimal system without a desktop, unencrypted. Fastest smoke test.
+desktop = "none"
+
+[disk]
+device = "/dev/vda"
+encrypt = false
+
+[system]
+hostname = "emergence-min"
+
+[user]
+username = "tester"
+
+[portage]
+binhost = "x86-64"
+
+[boot]
+timeout = 1
+extra_cmdline = "console=tty0 console=ttyS0,115200"
+
+[secrets]
+user_password = "tester"

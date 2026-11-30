@@ -1,0 +1,257 @@
+#!/bin/bash
+# emvm: QEMU/KVM test VMs for the emergence installer. No root or libvirt needed.
+#
+#   vm/emvm live              boot the live ISO with the test disk attached (GUI window)
+#   vm/emvm boot              boot the installed system from the test disk
+#   vm/emvm auto ANSWERS      unattended install from an answers file (headless, serial in terminal)
+#   vm/emvm test ANSWERS      fresh disk + unattended install + boot check (pass/fail)
+#   vm/emvm check ANSWERS     boot check only, on the existing test disk (pass/fail)
+#   vm/emvm reset             delete the test disk and UEFI variables
+#   vm/emvm snap save|load|list|rm [NAME]   snapshots of the (powered-off) test VM
+#
+# Options (before or after the command):
+#   --iso PATH     ISO to boot (default: newest out/emergence-*.iso, or $EMVM_ISO)
+#   --serial       headless: serial console in this terminal (Ctrl-a x quits, Ctrl-a c monitor)
+#   --gl           3D acceleration (virtio-vga-gl + VirGL) in the GUI window
+#   --no-dev       run the installer built into the ISO instead of ./src from this checkout
+#
+# Dev mode (default for live/auto): this checkout's src/ is shared into the live VM over 9p
+# and the `emergence` command there runs it. Edit code here, re-run `emergence` in the VM;
+# rebuild the ISO only when the live environment itself changes.
+#
+# Environment: EMVM_CPUS (3/4 of host threads), EMVM_MEM (half the host RAM, max 2G per CPU),
+#              EMVM_DISK_SIZE (60G), EMVM_SSH_PORT (2222),
+#              EMVM_DIR (work/vm), OVMF_CODE, OVMF_VARS
+set -euo pipefail
+
+repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+state=${EMVM_DIR:-$repo/work/vm}
+disk=$state/disk.qcow2
+vars=$state/OVMF_VARS.fd
+OVMF_CODE=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}
+OVMF_VARS=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
+# Size the VM from the host: 3/4 of the threads (at least 2) and half the RAM, but no more RAM
+# than 2 GiB per vCPU (the installer runs one compile job per 2 GiB, Handbook MAKEOPTS rule).
+host_threads=$(nproc)
+host_mem_gib=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024 / 1024 ))
+auto_cpus=$(( host_threads * 3 / 4 )); (( auto_cpus >= 2 )) || auto_cpus=2
+auto_mem=$(( host_mem_gib / 2 )); (( auto_mem <= auto_cpus * 2 )) || auto_mem=$(( auto_cpus * 2 ))
+(( auto_mem >= 4 )) || auto_mem=4
+CPUS=${EMVM_CPUS:-$auto_cpus}
+MEM=${EMVM_MEM:-${auto_mem}G}
+DISK_SIZE=${EMVM_DISK_SIZE:-60G}
+SSH_PORT=${EMVM_SSH_PORT:-2222}
+
+iso=${EMVM_ISO:-}
+serial=false
+gl=false
+dev=true
+cmd=""
+args=()
+
+die() { echo "emvm: $*" >&2; exit 1; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--iso) iso=$(readlink -f "${2:?--iso needs a path}"); shift ;;
+		--serial) serial=true ;;
+		--gl) gl=true ;;
+		--no-dev) dev=false ;;
+		-h|--help|help) usage ;;
+		-*) die "unknown option $1 (see --help)" ;;
+		*) if [[ -z $cmd ]]; then cmd=$1; else args+=("$1"); fi ;;
+	esac
+	shift
+done
+[[ -n $cmd ]] || usage 1
+
+# --------------------------------------------------------------------------- helpers
+
+need_kvm() {
+	[[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not accessible (is KVM enabled? are you in the kvm group?)"
+	[[ -f $OVMF_CODE ]] || die "UEFI firmware not found at $OVMF_CODE (install edk2-ovmf or set OVMF_CODE)"
+}
+
+find_iso() {
+	if [[ -z $iso ]]; then
+		iso=$(ls -t "$repo"/out/emergence-*.iso 2>/dev/null | head -n 1 || true)
+	fi
+	[[ -n $iso && -f $iso ]] || die "no ISO found; build one with iso/build.sh or pass --iso PATH"
+	echo "ISO: $iso"
+}
+
+ensure_vm() {
+	mkdir -p "$state"
+	if [[ ! -f $disk ]]; then
+		qemu-img create -q -f qcow2 "$disk" "$DISK_SIZE"
+		echo "created empty test disk $disk ($DISK_SIZE)"
+	fi
+	[[ -f $vars ]] || cp "$OVMF_VARS" "$vars"
+}
+
+reset_vm() {
+	rm -f "$disk" "$vars"
+	echo "test disk and UEFI variables deleted"
+}
+
+# Build the QEMU command line in the global array `q`.
+#   $1: "live" (ISO first in boot order) or "disk"
+#   $2: "gui" | "serial" | "headless-log" | "stdio"
+build_qemu() {
+	local mode=$1 display=$2
+	local log=$state/serial-$mode.log
+	q=(
+		qemu-system-x86_64
+		-name "emergence-$mode"
+		-machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEM"
+		-drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE"
+		-drive if=pflash,format=raw,file="$vars"
+		# The test disk is the only virtio disk, so it is /dev/vda in the guest.
+		# cache=unsafe: no host-side flushes. Test disks are disposable; only a host crash loses data.
+		-drive if=none,id=hd,format=qcow2,file="$disk",discard=unmap,cache=unsafe
+		-device virtio-blk-pci,drive=hd,bootindex=1
+		-nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
+		-device virtio-rng-pci
+	)
+	if [[ $mode == live ]]; then
+		# bootindex=0 makes OVMF try the ISO first even after an install added a boot entry.
+		q+=(-drive if=none,id=cd,media=cdrom,readonly=on,file="$iso" -device ide-cd,drive=cd,bootindex=0)
+		if $dev; then
+			q+=(-virtfs "local,path=$repo/src,mount_tag=emergence-src,security_model=none,readonly=on,id=emergence-src")
+		fi
+		# The installer mirrors its log to this port (see LOG_MIRROR_PORT in executor.py).
+		q+=(-device virtio-serial-pci
+			-chardev "file,id=instlog,path=$state/install.log"
+			-device virtserialport,chardev=instlog,name=org.emergence.log)
+	fi
+	case "$display" in
+		gui)
+			if $gl; then
+				q+=(-device virtio-vga-gl -display gtk,gl=on)
+			else
+				q+=(-device virtio-vga -display gtk)
+			fi
+			q+=(-device qemu-xhci -device usb-tablet -chardev "file,id=ser,path=$log" -serial chardev:ser)
+			echo "serial console log: $log"
+			;;
+		serial)
+			q+=(-display none -device virtio-vga
+				-chardev "stdio,id=ser,mux=on,signal=off,logfile=$log" -serial chardev:ser -mon chardev=ser)
+			echo "serial console (log: $log). Ctrl-a x quits, Ctrl-a c switches to the QEMU monitor."
+			;;
+		headless-log)  # serial shown in the terminal and logged; Ctrl-C stops the VM
+			q+=(-display none -device virtio-vga -no-reboot
+				-chardev "stdio,id=ser,signal=on,logfile=$log" -serial chardev:ser -monitor none)
+			;;
+		stdio)  # raw serial on stdin/stdout, for vm/boot_check.py
+			q+=(-display none -device virtio-vga -serial stdio -monitor none)
+			;;
+	esac
+}
+
+display_mode() { $serial && echo serial || echo gui; }
+
+prepare_answers() {
+	local answers=$1
+	[[ -f $answers ]] || die "answers file not found: $answers"
+	PYTHONPATH=$repo/src python3 -c 'import sys; from pathlib import Path; from emergence import config as C
+cfg, s = C.load(Path(sys.argv[1]), allow_secrets=True)
+errs = C.validate(cfg, s)
+sys.exit("answers file problems:\n  " + "\n  ".join(errs) if errs else 0)' "$answers"
+	rm -rf "$state/answers"
+	mkdir -p "$state/answers"
+	cp "$answers" "$state/answers/answers.toml"
+	q+=(-virtfs "local,path=$state/answers,mount_tag=emergence-answers,security_model=none,readonly=on,id=emergence-answers")
+}
+
+run_auto() {
+	local answers=$1 log=$state/serial-live.log
+	find_iso
+	reset_vm
+	ensure_vm
+	build_qemu live headless-log
+	prepare_answers "$answers"
+	echo "==> unattended install from $answers ($CPUS CPUs, $MEM RAM); Ctrl-C aborts"
+	"${q[@]}" </dev/null || true
+	if grep -q 'EMERGENCE-INSTALL-RESULT: 0' "$log"; then
+		echo "==> install succeeded"
+	else
+		echo "!!! install failed or was interrupted (serial log: $log)" >&2
+		return 1
+	fi
+}
+
+# --------------------------------------------------------------------------- commands
+
+case "$cmd" in
+	live)
+		need_kvm; find_iso; ensure_vm
+		echo "VM: $CPUS vCPUs, $MEM RAM (host: $host_threads threads, ${host_mem_gib} GiB)"
+		build_qemu live "$(display_mode)"
+		$dev && echo "dev mode: the VM runs the installer from $repo/src"
+		echo "install log (live copy on the host): $state/install.log"
+		exec "${q[@]}"
+		;;
+	boot)
+		need_kvm
+		[[ -f $disk ]] || die "no test disk yet; install first (vm/emvm live or vm/emvm auto ANSWERS)"
+		build_qemu disk "$(display_mode)"
+		exec "${q[@]}"
+		;;
+	auto)
+		[[ ${#args[@]} -eq 1 ]] || die "usage: vm/emvm auto ANSWERS.toml"
+		need_kvm
+		run_auto "${args[0]}"
+		;;
+	test)
+		[[ ${#args[@]} -eq 1 ]] || die "usage: vm/emvm test ANSWERS.toml"
+		need_kvm
+		run_auto "${args[0]}"
+		echo "==> booting the installed system"
+		build_qemu disk stdio
+		python3 -I "$repo/vm/boot_check.py" --answers "${args[0]}" \
+			--timeout "${EMVM_BOOT_TIMEOUT:-900}" --log "$state/serial-boot.log" -- "${q[@]}"
+		echo "==> PASS"
+		;;
+	check)
+		[[ ${#args[@]} -eq 1 ]] || die "usage: vm/emvm check ANSWERS.toml"
+		need_kvm
+		[[ -f $disk ]] || die "no test disk yet; install first"
+		echo "==> booting the installed system"
+		build_qemu disk stdio
+		python3 -I "$repo/vm/boot_check.py" --answers "${args[0]}" \
+			--timeout "${EMVM_BOOT_TIMEOUT:-900}" --log "$state/serial-boot.log" -- "${q[@]}"
+		echo "==> PASS"
+		;;
+	reset)
+		reset_vm
+		;;
+	snap)
+		sub=${args[0]:-list}
+		name=${args[1]:-}
+		[[ -f $disk ]] || die "no test disk"
+		case "$sub" in
+			list) qemu-img snapshot -l "$disk" ;;
+			save)
+				[[ -n $name ]] || die "usage: vm/emvm snap save NAME"
+				qemu-img snapshot -c "$name" "$disk"
+				cp "$vars" "$state/OVMF_VARS.$name.fd"
+				echo "saved snapshot '$name'"
+				;;
+			load)
+				[[ -n $name ]] || die "usage: vm/emvm snap load NAME"
+				qemu-img snapshot -a "$name" "$disk"
+				[[ -f $state/OVMF_VARS.$name.fd ]] && cp "$state/OVMF_VARS.$name.fd" "$vars"
+				echo "restored snapshot '$name'"
+				;;
+			rm)
+				[[ -n $name ]] || die "usage: vm/emvm snap rm NAME"
+				qemu-img snapshot -d "$name" "$disk"
+				rm -f "$state/OVMF_VARS.$name.fd"
+				;;
+			*) die "usage: vm/emvm snap save|load|list|rm [NAME]" ;;
+		esac
+		;;
+	*) die "unknown command '$cmd' (see --help)" ;;
+esac

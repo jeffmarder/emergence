@@ -1,0 +1,13 @@
+[Unit]
+Description=emergence unattended install (when an EMERGE_ANS answers volume is attached)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/emergence-auto
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
