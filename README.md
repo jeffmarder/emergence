@@ -56,19 +56,9 @@ under `[portage]`.
 
 ## Screenshots
 
-These are the real Linux console of the live ISO (in QEMU), not a terminal emulator.
-
-Long lists are pickers with a filter:
-
 ![Time zone picker filtered by "new"](docs/screenshots/timezone.png)
 
-The review screen lists every step before anything is changed. Type the disk name to start:
-
 ![Review screen with the summary and all 19 steps](docs/screenshots/review.png)
-
-During the install, the "Now" panel shows what is happening: the package being built, CPU, disk
-and network activity, and the busiest processes. While a package compiles from source, the log
-pane follows its build log, so a long build looks busy instead of stuck:
 
 ![Install screen while mesa compiles](docs/screenshots/installing.png)
 
