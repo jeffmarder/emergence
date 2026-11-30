@@ -62,6 +62,10 @@ under `[portage]`.
 
 ![Install screen while mesa compiles](docs/screenshots/installing.png)
 
+**Obligatory post-install fastfetch**
+<img width="1611" height="968" alt="fastfetch" src="https://github.com/user-attachments/assets/df101f0b-3e3a-46be-bb6e-b386964af43d" />
+
+
 ## Design
 
 See [DESIGN.md](DESIGN.md). In short: the TUI builds a config, `build_plan()` turns it into a
