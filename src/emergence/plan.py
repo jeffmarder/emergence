@@ -369,15 +369,22 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
     if cfg.boot.extra_cmdline:
         cmdline.append(cfg.boot.extra_cmdline)
     dracut = F.DRACUT_CONF + (F.DRACUT_CRYPT_CONF if encrypt else "")
-    steps.append(Step("boot-prep", "Kernel command line, dracut and systemd-boot", [
+    steps.append(Step("boot-prep", "Kernel command line and dracut configuration", [
         WriteFile(t("/etc/kernel/cmdline"), " ".join(cmdline) + "\n"),
         # Handbook (Kernel, systemd-boot): both kernel-install paths read the same command line.
         run("mkdir", "-p", t("/etc/cmdline.d")),
         Symlink("/etc/kernel/cmdline", t("/etc/cmdline.d/00-installkernel.conf")),
         WriteFile(t("/etc/dracut.conf.d/local.conf"), dracut),
+    ]))
+    # A step of its own: it emerges a hundred or more packages (a few compile, such as systemd),
+    # and the install screen shows the step title the whole time.
+    steps.append(Step("world", "Update the base system to the new profile and USE flags", [
         # Rebuild what changed with the new profile and package.use (systemd gains boot,
         # cryptsetup), using binary packages wherever USE matches.
         emerge("--update", "--deep", "--newuse", "@world"),
+    ]))
+    steps.append(Step("bootloader", "Install systemd-boot", [
+        # Needs systemd built with USE=boot, which the base system update provides.
         chroot("bootctl", "install", f"--esp-path={L.ESP_MOUNT}"),
         WriteFile(t(f"{L.ESP_MOUNT}/loader/loader.conf"), F.loader_conf(cfg.boot.timeout)),
     ]))

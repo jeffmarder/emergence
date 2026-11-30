@@ -45,6 +45,8 @@ def test_step_ids_unique_and_ordered():
     assert len(ids) == len(set(ids))
     assert ids[0] == "preflight" and ids[-1] == "finish"
     assert ids.index("partition") < ids.index("encrypt") < ids.index("mkfs") < ids.index("stage3")
+    # systemd-boot needs the systemd that the base system update rebuilds with USE=boot
+    assert ids.index("portage") < ids.index("world") < ids.index("bootloader") < ids.index("packages")
 
 
 def test_nvme_partition_names_and_luks():
