@@ -167,8 +167,8 @@ class DiskEditor(Editor):
                    if disk else "[ansi_yellow]no disk selected[/]")
         return (f"Install to   {current}\n\n"
                 "[b]The whole disk is erased.[/b] It gets a 1 GiB EFI system partition and btrfs "
-                "on the rest (inside LUKS2 when encrypted), with subvolumes for snapper snapshots "
-                "you can boot from the boot menu.\n\n"
+                "on the rest (inside LUKS2 when encrypted), with hourly snapper snapshots of /home "
+                "for getting back deleted or changed files.\n\n"
                 "Dual boot and installing next to another system are not supported.")
 
     def body(self):

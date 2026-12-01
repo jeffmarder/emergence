@@ -44,6 +44,9 @@ DESKTOP_COMMON = [
     "sys-apps/flatpak",
     "media-fonts/noto",
     "media-fonts/noto-emoji",
+    # Browse snapper snapshots and restore files (stable on amd64; not on the binhost, a small
+    # Qt 6 build). Desktops only: it is a GUI.
+    "app-admin/btrfs-assistant",
 ]
 
 DESKTOPS = {

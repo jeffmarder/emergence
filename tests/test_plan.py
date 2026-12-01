@@ -79,7 +79,7 @@ def test_root_is_default_subvolume_snapshot_1():
     assert ("btrfs", "subvolume", "set-default", f"{L.TOPLEVEL_MNT}/@/.snapshots/1/snapshot") in argvs
     fstab = files(plan)[L.TARGET + "/etc/fstab"].content
     root_line = next(ln for ln in fstab.splitlines() if not ln.startswith("#") and re.search(r"\s/\s", ln))
-    assert "subvol=" not in root_line  # follows the default subvolume, so rollback works
+    assert "subvol=" not in root_line  # follows the default subvolume
     assert "subvol=/@home" in fstab and "subvol=/@/.snapshots" in fstab
     info = files(plan)[f"{L.TOPLEVEL_MNT}/@/.snapshots/1/info.xml"].content
     assert "<num>1</num>" in info and "@@NOW_UTC@@" in info
@@ -132,6 +132,9 @@ def test_desktop_choices(desktop, profile, dm, stage3):
         assert dm in enable
     else:
         assert "sddm" not in enable and "gdm" not in enable
+    # Btrfs Assistant (snapshot browser, a Qt GUI) on desktops only
+    main_emerge = [a for a in argvs if "--noreplace" in a][-1]
+    assert ("app-admin/btrfs-assistant" in main_emerge) == (dm is not None)
     fetch = next(a for a in actions(plan) if isinstance(a, Call) and a.name == "fetch_stage3")
     assert dict(fetch.kwargs)["variant"] == stage3
 
@@ -214,7 +217,8 @@ def test_installed_system_is_vanilla():
     assert paths[L.TARGET + "/etc/sudoers.d/10-wheel"].mode == 0o440
     dracut = paths[L.TARGET + "/etc/dracut.conf.d/local.conf"].content
     assert 'hostonly_cmdline="no"' in dracut and 'add_dracutmodules+=" crypt dm rootfs-block "' in dracut
-    assert "editor yes" in paths[L.TARGET + "/efi/loader/loader.conf"].content
+    # The boot menu editor is left at systemd-boot's default, not configured for snapshot booting
+    assert "editor" not in paths[L.TARGET + "/efi/loader/loader.conf"].content
 
 
 def test_handbook_steps():
@@ -352,3 +356,89 @@ def test_target_mounts_are_private():
         private = argvs.index(("mount", "--make-private", path))
         first_real = next(i for i, a in enumerate(argvs) if a[:2] == ("mount", "-o") and a[-1] == path)
         assert bind < private < first_real
+
+
+def snapper_step(plan):
+    return next(s for s in plan.steps if s.id == "snapper")
+
+
+def snapper_config(text: str) -> dict[str, str]:
+    return dict(re.findall(r'^([A-Z_]+)="(.*)"$', text, re.M))
+
+
+def test_home_gets_timeline_snapshots_root_only_manual_checkpoints():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    root = snapper_config(files(plan)[L.TARGET + "/etc/snapper/configs/root"].content)
+    assert root["SUBVOLUME"] == "/"
+    assert root["TIMELINE_CREATE"] == "no" and root["TIMELINE_CLEANUP"] == "no"
+    assert root["NUMBER_CLEANUP"] == "yes"  # for checkpoints created with --cleanup-algorithm number
+
+    step = [a for a in snapper_step(plan).actions if isinstance(a, Run)]
+    create = next(a for a in step if "create-config" in a.argv)
+    assert create.chroot and create.argv == ("snapper", "--no-dbus", "-c", "home", "create-config", "/home")
+    set_config = next(a for a in step if "set-config" in a.argv)
+    home = dict(arg.split("=", 1) for arg in set_config.argv[set_config.argv.index("set-config") + 1:])
+    assert home["TIMELINE_CREATE"] == "yes" and home["TIMELINE_CLEANUP"] == "yes"
+    assert [home[f"TIMELINE_LIMIT_{k}"] for k in ("HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY")] == \
+        ["24", "7", "4", "3", "0"]
+
+    assert files(plan)[L.TARGET + "/etc/conf.d/snapper"].content == 'SNAPPER_CONFIGS="root home"\n'
+    enable = next(a.argv for a in runs(plan) if a.argv[:2] == ("systemctl", "enable"))
+    assert "snapper-timeline.timer" in enable and "snapper-cleanup.timer" in enable
+    # No pre/post snapshots around emerge: nothing hooks into portage
+    assert not any("bashrc" in path for path in files(plan))
+
+
+def test_only_root_can_use_snapper():
+    """An allowed user could delete snapshots and undo changes as root without a password."""
+    plan = build_plan(cfg_for(), INTEL_V3)
+    root = snapper_config(files(plan)[L.TARGET + "/etc/snapper/configs/root"].content)
+    set_config = next(a for a in runs(plan) if "set-config" in a.argv).argv
+    for settings in (root, dict(arg.split("=", 1) for arg in set_config if "=" in arg)):
+        assert settings["ALLOW_USERS"] == "" and settings["ALLOW_GROUPS"] == ""
+        assert settings["SYNC_ACL"] == "no"
+
+
+def test_snapper_step_is_safe_to_resume():
+    """A resumed install skips create-config (it would fail on the existing /home/.snapshots),
+    and everything else in the step can run twice."""
+    plan = build_plan(cfg_for(), INTEL_V3)
+    step = snapper_step(plan).actions
+    create = next(a for a in step if isinstance(a, Run) and "create-config" in a.argv)
+    assert create.unless == ("test", "-e", L.TARGET + "/etc/snapper/configs/home")
+    others = [a for a in step if a is not create]
+    assert all(isinstance(a, WriteFile) or "set-config" in a.argv for a in others)
+    # the full config list is written after create-config, which appends to the list it finds
+    confd = next(i for i, a in enumerate(step) if isinstance(a, WriteFile) and a.path.endswith("conf.d/snapper"))
+    assert confd > step.index(create)
+    # snapper is installed (packages step) before it is configured
+    ids = step_ids(plan)
+    assert ids.index("packages") < ids.index("snapper") < ids.index("services")
+
+
+def test_home_snapshots_keep_snappers_permissions():
+    """/home/.snapshots stays root:root 0750 as snapper creates it: the one barrier in front of
+    the snapshots, whose own directories are world-readable. Nothing in the plan changes its mode
+    or ACLs, or the homes' modes (Gentoo's defaults)."""
+    plan = build_plan(cfg_for(), INTEL_V3)
+    for a in runs(plan):
+        if a.argv[0] in ("chmod", "chown", "setfacl"):
+            assert not any("/home" in arg for arg in a.argv), a.argv
+    assert not any(a.argv[0] == "sed" and "/etc/login.defs" in a.argv for a in runs(plan))
+
+
+def test_no_snapshot_boot_promises():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    for path, w in files(plan).items():
+        assert "rootflags" not in w.content and "rollback" not in w.content, path
+    assert not any(a.argv[:2] == ("snapper", "rollback") for a in runs(plan))
+
+
+def test_wheel_members_are_polkit_admins_on_desktops():
+    """Root is locked, so polkit's default admin (root) could never authenticate: Btrfs
+    Assistant and the desktops' system settings ask for a wheel member's own password instead."""
+    path = L.TARGET + "/etc/polkit-1/rules.d/10-admin.rules"
+    for desktop in (C.Desktop.KDE, C.Desktop.GNOME):
+        rule = files(build_plan(cfg_for(desktop=desktop), INTEL_V3))[path].content
+        assert 'return ["unix-group:wheel"];' in rule and "addAdminRule" in rule
+    assert path not in files(build_plan(cfg_for(desktop=C.Desktop.NONE), INTEL_V3))

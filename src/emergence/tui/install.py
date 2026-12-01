@@ -50,6 +50,7 @@ class ReviewScreen(Screen):
             ("Disk", disk),
             ("Encryption", "LUKS2 (argon2id)" if cfg.disk.encrypt else "none"),
             ("Swap", swap),
+            ("Snapshots", "/home hourly (snapper); / manual checkpoints only"),
             ("Desktop", desktop_name(cfg.desktop)),
             ("Hostname", cfg.system.hostname),
             ("Time zone", cfg.system.timezone),

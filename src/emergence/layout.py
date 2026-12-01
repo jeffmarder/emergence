@@ -1,13 +1,13 @@
-"""Disk and btrfs layout (openSUSE-style, so `snapper rollback` works).
+"""Disk and btrfs layout (openSUSE-style, the layout snapper's root config expects).
 
     @                        top-level container, never mounted as /
-    @/.snapshots             -> /.snapshots (snapper)
+    @/.snapshots             -> /.snapshots (snapper checkpoints of /)
     @/.snapshots/1/snapshot  -> /  (selected via the btrfs *default subvolume*)
-    @home, @var_log, ...     -> mounted explicitly, excluded from root snapshots
+    @home, @var_log, ...     -> mounted explicitly, not part of checkpoints of /
+    @home/.snapshots         -> /home/.snapshots, created by `snapper create-config /home`
 
-/ is mounted without a subvol= option, so a rollback only has to change the default
-subvolume. /var/db/pkg stays inside the root snapshot, keeping rollbacks consistent with
-portage's installed-package database.
+/ is mounted without a subvol= option and follows the default subvolume. /var/db/pkg stays in
+the root subvolume with the rest of the installed system.
 """
 
 from __future__ import annotations
@@ -65,8 +65,8 @@ def fstab(swap: bool) -> str:
         rows.append((SWAPFILE, "none", "swap", "defaults", "0 0"))
     width = [max(len(r[i]) for r in rows) for i in range(4)]
     lines = [
-        "# / has no subvol= option on purpose: it follows the btrfs default subvolume,",
-        "# which `snapper rollback` changes.",
+        "# / has no subvol= option on purpose: it follows the btrfs default subvolume",
+        "# (@/.snapshots/1/snapshot).",
     ]
     for r in rows:
         lines.append("  ".join(c.ljust(w) for c, w in zip(r[:4], width, strict=True)) + "  " + r[4])

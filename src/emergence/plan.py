@@ -412,6 +412,8 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         WriteFile(t("/etc/sudoers.d/10-wheel"), F.SUDOERS_WHEEL, mode=0o440),
         chroot("passwd", "--lock", "root"),
     ]
+    if desktop is not Desktop.NONE:  # polkit comes with the desktops
+        user_actions.append(WriteFile(t(F.POLKIT_ADMIN_RULE_PATH), F.POLKIT_ADMIN_RULE))
     steps.append(Step("users", f"Create user {u.username} (sudo via wheel), lock root", user_actions))
 
     services = ["NetworkManager", "systemd-resolved", "systemd-timesyncd", "fstrim.timer",
@@ -424,8 +426,17 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         svc_actions.append(run(
             "btrfs", "filesystem", "mkswapfile", "--size", f"{cfg.disk.swapfile_gib}g", t(L.SWAPFILE)
         ))
-    steps.append(Step("snapper", "Snapper (timeline snapshots of /)", [
+    home_config = t("/etc/snapper/configs/home")
+    steps.append(Step("snapper", "Snapper: hourly snapshots of /home, manual checkpoints of /", [
         WriteFile(t("/etc/snapper/configs/root"), F.SNAPPER_ROOT_CONFIG, mode=0o640),
+        # Snapper's own setup for /home: the /home/.snapshots subvolume and a config from the
+        # default template. Skipped once the config exists, so a resumed install neither fails
+        # on the existing subvolume nor touches snapshots in it. --no-dbus: no snapperd here.
+        chroot("snapper", "--no-dbus", "-c", "home", "create-config", "/home",
+               unless=("test", "-e", home_config)),
+        chroot("snapper", "--no-dbus", "-c", "home", "set-config",
+               *(f"{k}={v}" for k, v in F.SNAPPER_HOME_SETTINGS)),
+        # Last: create-config adds "home" to whatever list it finds; this states the whole list.
         WriteFile(t("/etc/conf.d/snapper"), F.SNAPPER_CONFD),
     ]))
 
