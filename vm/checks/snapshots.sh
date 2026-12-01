@@ -153,8 +153,14 @@ snapper -c root delete "$d"
 if [[ -x /usr/bin/btrfs-assistant ]]; then
 	echo "== desktop: Btrfs Assistant and polkit"
 	check "wheel members are polkit admins" grep -q '"unix-group:wheel"' /etc/polkit-1/rules.d/10-admin.rules
+	# polkitd starts on demand (gdm asks at boot, sddm doesn't): start it to see it load the rules
+	systemctl start polkit.service
+	# polkitd also looks in rules directories that need not exist (/run, /usr/local) and logs
+	# "Error opening rules directory" for each: not a problem with the rules.
 	refuse "polkit loaded its rules without errors" sh -c \
-		"journalctl -b --no-pager -u polkit.service | grep -i 'error\|exception'"
+		"journalctl -b --no-pager -u polkit.service | grep -i 'error\|exception' | grep -v 'Error opening rules directory: .*No such file or directory'"
+	check "polkit finished loading its rules" sh -c \
+		"journalctl -b --no-pager -u polkit.service | grep -q 'Finished loading, compiling and executing'"
 	check "btrfs-assistant's privileged helper is installed" test -x /usr/lib/btrfs-assistant/btrfs-assistant-helper
 fi
 
