@@ -51,7 +51,7 @@ run in QEMU. See "Not yet verified" at the end.
 1. Partition: GPT with a 1 GiB ESP (FAT32) and the rest as LUKS2 → btrfs, or plain btrfs.
 2. Create the btrfs layout (see below), extract a desktop-systemd stage3 into the initial root snapshot, and verify the GPG signature and checksums. Do not repeat gentoo-install's BLAKE2B/SHA512 DIGESTS bug.
 3. Portage: a snapshot of the `::gentoo` repo, the binhost in `binrepos.conf` (x86-64-v3 variant if the CPU supports it), `FEATURES="getbinpkg binpkg-request-signature"`, and `getuto`. Profile: `desktop/plasma/systemd`, `desktop/gnome/systemd`, or a plain systemd profile.
-   - **USE policy:** match what the binhost was built with. Portage uses a binary package only if its USE flags exactly match one of the builds on the binhost. That includes USE_EXPAND variables such as `CPU_FLAGS_X86`, `VIDEO_CARDS` and `L10N`. The only deliberate base changes are `sys-apps/systemd boot cryptsetup` and `sys-kernel/installkernel dracut systemd-boot`, so systemd may be compiled once. See "Hardware detection and tuning" below.
+   - **USE policy:** match what the binhost was built with. Portage uses a binary package only if its USE flags exactly match one of the builds on the binhost. That includes USE_EXPAND variables such as `CPU_FLAGS_X86`, `VIDEO_CARDS` and `L10N`. The only deliberate base changes are `sys-apps/systemd boot cryptsetup` and `sys-kernel/installkernel dracut systemd-boot`, so systemd may be compiled once. A desktop gets USE beyond its profile only where emerge itself stops and asks for it, set to a build the binhost has (`DESKTOP_PACKAGE_USE` in `packages.py`). Today that is GNOME's `net-libs/ngtcp2 gnutls`: `gdm` pulls in `gnome-control-center`, which pulls in the binary `samba`, built against `ngtcp2[gnutls]`. The gnome profile leaves `gnutls` off, so without the line emerge fails with "there are no ebuilds built with USE flags to satisfy `>=net-libs/ngtcp2-1.12.0[gnutls]`". The binhost has ngtcp2 built both ways, so the line picks the other binary. See "Hardware detection and tuning" below.
 
 ## Hardware detection and tuning (`hw.py`, `tuning.py`)
 
@@ -206,18 +206,18 @@ as a resumed install does.
 
 Verified 2026-12-01 in QEMU (snapper 0.13.1, kernel 6.18.65, fresh installs from this code):
 
-- KDE and no desktop, LUKS: install, reboot, `snapshots.sh` PASS (51 and 48 checks). On KDE also
-  the polkit rule loading cleanly and Btrfs Assistant's helper; in an earlier KDE run with the
-  rule in place, Btrfs Assistant found both configs and Restore File brought back a deleted
-  file with its owner and mode (done by hand through the GUI, not automated).
+- KDE, GNOME and no desktop, LUKS: install, reboot, `snapshots.sh` PASS (52, 52 and 48 checks).
+  On both desktops also the polkit rule loading cleanly and Btrfs Assistant's helper. GNOME
+  needed `net-libs/ngtcp2 gnutls` (see "USE policy"); ngtcp2 then came from the binhost as a
+  binary. In an earlier KDE run with the rule in place, Btrfs Assistant found both configs and
+  Restore File brought back a deleted file with its owner and mode (done by hand through the
+  GUI, not automated).
 - The hourly timer created a `/home` snapshot and none of `/`; a second, older kernel next to
   the current one booted from the menu, and depclean behaved as described under Kernels.
 - Migration of an older install was simulated on a fresh one (old root config put back by
   hand), not run on a real older install.
 
-Not yet verified: GNOME (the install stopped at dependency resolution, before anything
-snapshot-related: the binhost's `samba`, pulled in by `gnome-control-center`, needs
-`net-libs/ngtcp2[gnutls]`, which the profile doesn't enable and `--autounmask=n` won't change);
+Not yet verified: Btrfs Assistant's GUI on GNOME (only its helper and polkit were checked);
 bare metal; a real kernel update (only an older kernel was added); a real older install migrated.
 
 ## Vanilla Gentoo

@@ -335,6 +335,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         WriteFile(t("/etc/portage/make.conf"), tun.make_conf(), append=True),
         WriteFile(t("/etc/portage/binrepos.conf/gentoo.conf"), P.binrepos_conf(cfg.portage.mirror, binhost)),
         *(WriteFile(t(path), content) for path, content in tun.package_use_files(encrypt=encrypt).items()),
+        *(WriteFile(t(path), content) for path, content in P.desktop_package_use_files(desktop).items()),
         *(WriteFile(t(path), content) for path, content in tun.package_license_files().items()),
         chroot("emerge-webrsync", "--quiet"),
         # getuto has a race: its subkey fallback pipes `echo` into gpg under pipefail + set -e,

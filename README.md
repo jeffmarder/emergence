@@ -69,6 +69,10 @@ configuration you can change or remove:
   with root locked, every "authenticate as administrator" prompt (Btrfs Assistant, system
   settings) could never succeed. With the rule, those prompts ask for your own password, as
   sudo does.
+- **GNOME: `net-libs/ngtcp2 gnutls`** (`/etc/portage/package.use/gnome`). GNOME's settings pull
+  in samba, which needs ngtcp2 built with gnutls, and the gnome profile doesn't enable that, so
+  `emerge gnome` stops and asks for it. Installing GNOME by hand, you'd add the same line. The
+  binhost has ngtcp2 built this way, so nothing compiles because of it.
 
 ## Screenshots
 

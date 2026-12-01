@@ -173,6 +173,12 @@ def test_use_flags_stay_minimal():
         "cryptsetup": ["sys-apps/systemd cryptsetup"],
     }
     assert "cryptsetup" not in {p.rsplit("/", 1)[-1] for p in files(build_plan(cfg_for(encrypt=False), INTEL_V3))}
+
+    # GNOME only: what emerge asks for to install it, matching a binhost build (see packages.py)
+    gnome = files(build_plan(cfg_for(desktop=C.Desktop.GNOME), INTEL_V3))[pu + "gnome"].content
+    assert [ln for ln in gnome.splitlines() if not ln.startswith("#")] == ["net-libs/ngtcp2 gnutls"]
+    for desktop in (C.Desktop.KDE, C.Desktop.NONE):
+        assert pu + "gnome" not in files(build_plan(cfg_for(desktop=desktop), INTEL_V3))
     make_conf = files(plan)[L.TARGET + "/etc/portage/make.conf"]
     assert make_conf.append
     assert "CPU_FLAGS_X86=" not in make_conf.content and "VIDEO_CARDS=" not in make_conf.content

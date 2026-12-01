@@ -65,6 +65,24 @@ DESKTOPS = {
     Desktop.NONE: [],
 }
 
+# USE a desktop needs beyond its profile: only what emerge itself stops and asks for when the
+# desktop is installed by hand, set to what the binhost built, so the binary is used.
+# /etc/portage/package.use/<desktop>, one per desktop that needs it.
+DESKTOP_PACKAGE_USE: dict[Desktop, list[str]] = {
+    Desktop.GNOME: [
+        "# GNOME's settings (gnome-control-center) pull in samba, which needs ngtcp2 with gnutls.",
+        "# The gnome profile doesn't enable it, so emerge stops and asks for it; the binhost has",
+        "# ngtcp2 built this way.",
+        "net-libs/ngtcp2 gnutls",
+    ],
+}
+
+
+def desktop_package_use_files(desktop: Desktop) -> dict[str, str]:
+    """/etc/portage/package.use/<desktop> -> content, for a desktop that needs one."""
+    lines = DESKTOP_PACKAGE_USE.get(desktop)
+    return {f"/etc/portage/package.use/{desktop.value}": "\n".join(lines) + "\n"} if lines else {}
+
 
 def world_packages(
     desktop: Desktop, *, encrypt: bool, hw: Hardware, hardware_pkgs: list[str], extra: list[str]
