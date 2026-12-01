@@ -5,7 +5,10 @@
 #   vm/emvm boot              boot the installed system from the test disk
 #   vm/emvm auto ANSWERS      unattended install from an answers file (headless, serial in terminal)
 #   vm/emvm test ANSWERS      fresh disk + unattended install + boot check (pass/fail)
-#   vm/emvm check ANSWERS     boot check only, on the existing test disk (pass/fail)
+#   vm/emvm check ANSWERS [CHECK]  boot check only, on the existing test disk (pass/fail)
+#                             The boot check logs in and runs vm/checks/CHECK as root (default
+#                             snapshots.sh: snapshots, file recovery, permissions; kernels.sh:
+#                             older kernels and depclean). Both change the system.
 #   vm/emvm reset             delete the test disk and UEFI variables
 #   vm/emvm snap save|load|list|rm [NAME]   snapshots of the (powered-off) test VM
 #
@@ -182,6 +185,18 @@ run_auto() {
 	fi
 }
 
+# Boot the test disk headless, answer the LUKS prompt, log in and run the checks of the
+# installed system in vm/checks (shared over 9p) as root.
+boot_check() {
+	local answers=$1 check=${2:-snapshots.sh}
+	echo "==> booting the installed system and checking it (serial log: $state/serial-boot.log)"
+	build_qemu disk stdio
+	q+=(-virtfs "local,path=$repo/vm/checks,mount_tag=emvm-check,security_model=none,readonly=on,id=emvm-check")
+	python3 -I "$repo/vm/boot_check.py" --answers "$answers" --check "$check" \
+		--timeout "${EMVM_BOOT_TIMEOUT:-900}" --log "$state/serial-boot.log" -- "${q[@]}"
+	echo "==> PASS"
+}
+
 # --------------------------------------------------------------------------- commands
 
 case "$cmd" in
@@ -208,21 +223,13 @@ case "$cmd" in
 		[[ ${#args[@]} -eq 1 ]] || die "usage: vm/emvm test ANSWERS.toml"
 		need_kvm
 		run_auto "${args[0]}"
-		echo "==> booting the installed system"
-		build_qemu disk stdio
-		python3 -I "$repo/vm/boot_check.py" --answers "${args[0]}" \
-			--timeout "${EMVM_BOOT_TIMEOUT:-900}" --log "$state/serial-boot.log" -- "${q[@]}"
-		echo "==> PASS"
+		boot_check "${args[0]}"
 		;;
 	check)
-		[[ ${#args[@]} -eq 1 ]] || die "usage: vm/emvm check ANSWERS.toml"
+		[[ ${#args[@]} -ge 1 && ${#args[@]} -le 2 ]] || die "usage: vm/emvm check ANSWERS.toml [CHECK]"
 		need_kvm
 		[[ -f $disk ]] || die "no test disk yet; install first"
-		echo "==> booting the installed system"
-		build_qemu disk stdio
-		python3 -I "$repo/vm/boot_check.py" --answers "${args[0]}" \
-			--timeout "${EMVM_BOOT_TIMEOUT:-900}" --log "$state/serial-boot.log" -- "${q[@]}"
-		echo "==> PASS"
+		boot_check "${args[@]}"
 		;;
 	reset)
 		reset_vm
