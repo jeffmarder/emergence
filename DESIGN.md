@@ -1,8 +1,7 @@
 # emergence — a Gentoo TUI installer that actually works
 
-Status (2026-11-29): scaffolded. The installer core, TUI, snapshot boot-entry tool, ISO build
-and VM harness are written. Unit tests pass, but no real install or ISO build has run yet; see
-"Not yet verified" at the end.
+Status (2026-12-01): the installer core, TUI, ISO build and VM harness work; installs have only
+run in QEMU. See "Not yet verified" at the end.
 
 ## Code map
 
@@ -20,14 +19,15 @@ and VM harness are written. Unit tests pass, but no real install or ISO build ha
 | `src/emergence/tui/` | Textual TUI: settings menu and editors, review, install (`emergence --demo` runs it safely with a dry-run executor) |
 | `src/emergence/target/` | Configuration files written into the new system (no scripts or units: see "Vanilla Gentoo") |
 | `iso/` | Live ISO build (podman), live overlay, live package list |
-| `vm/` | `emvm` test-VM tool (live/boot/auto/test/snapshots), boot check, answer files |
+| `vm/` | `emvm` test-VM tool (live/boot/auto/test/snapshots), boot check, checks run inside the installed system (`vm/checks/`), answer files |
 
 ## Goals
 
 - Guided TUI install of Gentoo with good defaults and best practices, and a small set of meaningful choices.
 - Reliable: no runtime tool installation, no foreign live ISO, no version mismatches.
 - Fast: no compiling by default (official Gentoo binhost and `gentoo-kernel-bin`), with USE flags close to profile defaults.
-- Btrfs with snapper snapshots, the ability to **boot into snapshots**, and rollback.
+- Btrfs with snapper snapshots of `/home` for everyday file recovery, and manual checkpoints of `/`
+  (no bootable snapshots or rollback; see "Snapshots and recovery").
 - Full-disk encryption (LUKS2, argon2id).
 - Desktop choice: KDE Plasma, GNOME, or none (server/minimal).
 
@@ -99,15 +99,16 @@ Every setting is `auto` in `[tuning]` by default, so a saved config adapts to th
    - Desktop and services: NetworkManager, PipeWire, Bluetooth, the chosen DE and display manager (SDDM or GDM), firefox-bin, Flatpak.
    - Swap: zram-generator, with an optional swapfile in `@swap` for hibernation.
 5. System config: locale, keymap, timezone, hostname, a user in `wheel` with sudo, the **root account locked** (never left with an empty password), fstrim timer.
-6. Bootloader: systemd-boot plus our snapshot-entry generator (below).
+6. Bootloader: systemd-boot, with kernels installed by installkernel/kernel-install.
 
-## Btrfs layout (openSUSE-style, needed for `snapper rollback`)
+## Btrfs layout (openSUSE-style)
 
 ```
 @                         (top-level container, never mounted as /)
-@/.snapshots              → /.snapshots   (snapper)
+@/.snapshots              → /.snapshots   (snapper checkpoints of /)
 @/.snapshots/1/snapshot   → /             (selected via `btrfs subvolume set-default`)
 @home                     → /home
+@home/.snapshots          → /home/.snapshots  (created by `snapper create-config /home`)
 @var_log                  → /var/log
 @var_tmp                  → /var/tmp      (portage build dir; excluded from snapshots)
 @distfiles                → /var/cache/distfiles
@@ -116,31 +117,108 @@ Every setting is `auto` in `[tuning]` by default, so a saved config adapts to th
 @swap                     → /swap         (optional, NOCOW swapfile)
 ```
 
-- `/` is mounted with **no `subvol=` option**: it uses the default subvolume, so rollback only changes the default.
-- `/var/db/pkg` stays inside the root snapshot, so a rollback is consistent with the installed-package database.
+- `/` is mounted with **no `subvol=` option**: it uses the default subvolume. The layout was chosen
+  for `snapper rollback`, which is no longer offered (see below). It stays: changing how `/` is
+  found is a boot-chain change with nothing to gain, and snapper's root config expects
+  `/.snapshots` to be a subvolume.
+- `/var/db/pkg` stays in the root subvolume with the rest of the installed system.
 - Mount options: `noatime,compress=zstd:1`.
 
-## Snapshots and booting from them
+## Snapshots and recovery
 
-- snapper configuration for `/`: stock timeline snapshots (hourly, with timeline/number cleanup).
-  No pre/post wrapper around `emerge`: the Gentoo Snapper wiki's portage `bashrc` hook takes a
-  pre/post pair per package, and the timeline already covers "before the update".
-- Booting a snapshot uses only stock pieces (README, "Booting a snapshot"):
-  - In the systemd-boot menu, press `e` and add `rootflags=subvol=@/.snapshots/N/snapshot`. The
-    editor is left enabled in `loader.conf`. dracut uses `hostonly_cmdline="no"`, so `root=` and
-    `rootflags=` always come from the command line.
-  - `snapper rollback` then makes a writable copy the btrfs default subvolume. Because `/` is mounted
-    without `subvol=`, every normal boot entry boots the rolled-back system.
-  - Kernels live on the ESP (`/efi/<machine-id>/<kver>/`, written by kernel-install), not in
-    snapshots. For a snapshot from before a kernel update, pick the older kernel's entry. Gentoo
-    keeps it until `emerge --depclean`.
-- Considered and rejected:
-  - **Our own snapshot boot-entry generator** (the first version shipped one, similar to openSUSE's
-    `sdbootutil`, with a 4 GiB ESP holding kernel copies). It worked by layering custom tooling on the
-    installed system, which conflicts with the vanilla goal. Removed 2026-11-30.
-  - **GRUB with grub-btrfs:** grub-btrfs is not in the Gentoo repository (checked on
-    packages.gentoo.org, 2026-11-30). GRUB also can't unlock argon2id LUKS2 keyslots, and with `/boot`
-    outside the snapshots it boots old snapshots with the current kernel anyway.
+Changed 2026-12-01 (from hourly snapshots of `/` that could be booted from the systemd-boot
+editor and kept with `snapper rollback`). That promised something Gentoo does not give: a
+timeline snapshot of `/` can be taken in the middle of an `emerge`, so it need not be a
+consistent system, and the kernels and initramfs on the ESP are outside every snapshot and are
+removed independently of them. Booting an arbitrary old root is not a dependable rollback.
+Snapshots of `/home` are what helps day to day: deleted documents, overwritten files, a broken
+application config, and they need nothing from the boot loader.
+
+- **`/home`: timeline snapshots.** `snapper create-config /home` in the chroot (`--no-dbus`, no
+  snapperd there) creates `/home/.snapshots` and the config from snapper's default template; the
+  plan then applies `SNAPPER_HOME_SETTINGS` (`target/files.py`) with `snapper set-config`:
+  hourly snapshots, 24 hourly / 7 daily / 4 weekly / 3 monthly kept. Retention is by count, a
+  policy and not a disk-space limit: snapper only cleans up by space when the limits are ranges
+  (`10-20`), and `SPACE_LIMIT` also needs btrfs quotas (snapper(8), "cleanup"), which stay off
+  (quota accounting slows btrfs down, snapshot deletion in particular; not measured here). `snapper-timeline.timer` and `snapper-cleanup.timer` are
+  enabled in the target.
+- **`/`: manual checkpoints only.** The root config is written by hand (`/` already is snapshot 1
+  of `/.snapshots`, so `create-config /` would refuse), with `TIMELINE_CREATE` and
+  `TIMELINE_CLEANUP` off. Number cleanup stays on for checkpoints created with
+  `--cleanup-algorithm number`. Checkpoints are for comparing and copying files back, not for
+  booting or restoring the whole system. No pre/post snapshots around `emerge`: the Gentoo Snapper
+  wiki's portage `bashrc` hook takes a pair per package, and transaction-aware snapshots are out of
+  scope.
+- **Only root uses snapper.** `ALLOW_USERS`/`ALLOW_GROUPS` are empty in both configs (openSUSE's
+  default too). An allowed user talks to snapperd, which runs as root: anything running as that
+  user, malware included, could delete every snapshot or `undochange` files (system files, in
+  the root config) without a password. The first version allowed `wheel`.
+- **`/home/.snapshots` stays as snapper creates it, `root:root 0750`**, and the homes keep Gentoo's
+  modes. That directory is the one barrier: the snapshot directories, `info.xml` and each
+  snapshot's root under it are world-readable, and files inside keep their owners and modes. So a
+  privileged helper that opens one `<N>/snapshot` and hands the descriptor to a process running
+  as the user gives that user their own history with their own permissions as they stood then,
+  without opening `.snapshots` to everyone (checked in QEMU, see below). With Gentoo's `0755`
+  homes such a process can also read other users' world-readable old files, as it could live
+  ones, so a browser built this way restricts itself to the caller's home. Opening
+  `.snapshots` itself (`0755`) was considered and rejected: every user could then read every
+  home's past and deleted files unless homes were made private, a change to Gentoo's defaults.
+- **Recovery** is `sudo cp -a` from the snapshot, `sudo snapper undochange`, or Btrfs Assistant: its GUI runs as the user, read-only until "Unlock", which starts a root helper
+  (`/usr/lib/btrfs-assistant/btrfs-assistant-helper`) after a polkit admin prompt.
+- **polkit admins are the wheel group** (`/etc/polkit-1/rules.d/10-admin.rules`, desktops only,
+  as in the Gentoo wiki's Polkit page). Gentoo's default admin rule returns `unix-user:0`, and
+  root is locked, so that prompt asked for root's password and could never succeed; that broke
+  every admin prompt on the desktop, not just Btrfs Assistant (found 2026-12-01). wheel can use
+  sudo already, with the user's own password; polkit now asks for the same.
+- **Btrfs Assistant** (`app-admin/btrfs-assistant`) is installed on KDE and GNOME installs: stable
+  on amd64 (3.0.0; 3.1.0 is `~amd64`), not on the binhost, a small Qt 6 build whose Qt
+  dependencies are on the binhost. Not on installs without a desktop.
+- **Resuming** an install reruns the whole snapper step: `create-config` is skipped once
+  `/etc/snapper/configs/home` exists (it would fail on the existing subvolume, and must never
+  touch snapshots), `set-config` and the file writes are idempotent, and
+  `/etc/conf.d/snapper` is written last with the full list (`create-config` appends to it).
+- **Boot loader.** No snapshot entries. The menu editor is left at systemd-boot's default
+  (enabled) instead of being configured for snapshot booting: it is how kernel parameters are
+  added for recovery (`systemd.unit=emergency.target`, `nomodeset`), and it does not get past
+  LUKS. dracut keeps `hostonly_cmdline="no"`, so `root=` comes only from `/etc/kernel/cmdline`.
+- **Kernels.** Kernels are on the ESP, outside all snapshots; nothing of ours manages them.
+  Measured in the test VM with `vm/checks/kernels.sh` (gentoo-kernel-bin 6.18.65 installed,
+  6.12.119 added): each kernel gets its own installkernel boot entry and the newest is the
+  default; `emerge --depclean` removes every kernel package but the newest unless one is in
+  @world by slot (`sys-kernel/gentoo-kernel-bin:6.12.119`; SLOT is the version); after
+  depclean the old kernel's ESP entry, kernel and initramfs remain (the eclass's `pkg_postrm`
+  only cleans `/usr/src`) and so do its modules, 571 MB, because Portage's `make.globals` has
+  `UNINSTALL_IGNORE="/lib/modules/*"`. `kernel-install remove <kver>` removes the ESP part. The
+  README documents keeping a known-good kernel and cleaning up; no automatic retention is
+  promised.
+- Existing installs are not migrated; the README lists the commands for doing it by hand.
+- Considered and rejected earlier: our own snapshot boot-entry generator (like openSUSE's
+  `sdbootutil`, removed 2026-11-30: custom tooling on the installed system), and GRUB with
+  grub-btrfs (not in the Gentoo repository; GRUB can't unlock argon2id LUKS2 keyslots).
+
+Checked in QEMU by `vm/checks/snapshots.sh`, which `vm/emvm test` and `vm/emvm check` run as root
+after logging in over the serial console: configs and timers, a timer run (a new `/home`
+snapshot, none of `/`), recovering a deleted file (`cp -a`) and an overwritten one
+(`snapper undochange`), permissions with a second user (`.snapshots` locked; through a snapshot
+descriptor handed over by root, each reads their own old files and not the other's private
+ones; snapshots read-only), root checkpoints, and configuring again
+as a resumed install does.
+
+Verified 2026-12-01 in QEMU (snapper 0.13.1, kernel 6.18.65, fresh installs from this code):
+
+- KDE and no desktop, LUKS: install, reboot, `snapshots.sh` PASS (51 and 48 checks). On KDE also
+  the polkit rule loading cleanly and Btrfs Assistant's helper; in an earlier KDE run with the
+  rule in place, Btrfs Assistant found both configs and Restore File brought back a deleted
+  file with its owner and mode (done by hand through the GUI, not automated).
+- The hourly timer created a `/home` snapshot and none of `/`; a second, older kernel next to
+  the current one booted from the menu, and depclean behaved as described under Kernels.
+- Migration of an older install was simulated on a fresh one (old root config put back by
+  hand), not run on a real older install.
+
+Not yet verified: GNOME (the install stopped at dependency resolution, before anything
+snapshot-related: the binhost's `samba`, pulled in by `gnome-control-center`, needs
+`net-libs/ngtcp2[gnutls]`, which the profile doesn't enable and `--autounmask=n` won't change);
+bare metal; a real kernel update (only an older kernel was added); a real older install migrated.
 
 ## Vanilla Gentoo
 
@@ -300,10 +378,9 @@ Verified 2026-11-30: the TUI on tty1 of the live ISO (dev mode), every screen th
 
 - `bootctl install` inside the chroot creates the EFI boot entry.
 - installkernel with `systemd-boot` writes `/efi/<machine-id>/<kver>/{linux,initrd}` and a loader entry (the install now fails if no entry exists).
-- `systemctl preset-all` in the chroot, and booting a read-only snapshot with `rootflags=subvol=...` from the systemd-boot editor.
+- `systemctl preset-all` in the chroot.
 - The x86-64-v3 binhost covers the desktop package sets, and how much compiles locally (systemd at least).
 - Gentoo's snapper reads `SNAPPER_CONFIGS` from `/etc/conf.d/snapper`.
-- `snapper rollback` with this layout, end to end.
 
 ## Open questions
 

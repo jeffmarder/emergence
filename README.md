@@ -17,8 +17,8 @@ describes, with a few choices made for you. Nothing of the installer stays behin
 wrappers or services of its own, only standard packages and configuration files. Where it
 deviates from the Handbook, DESIGN.md says why.
 
-- **Btrfs** with an openSUSE-style layout and stock **snapper** timeline snapshots, so
-  `snapper rollback` works and any snapshot can be booted (see "Booting a snapshot")
+- **Btrfs** with hourly **snapper** snapshots of `/home`, for getting back deleted or
+  overwritten files, and optional manual checkpoints of `/` (see "Snapshots and recovery")
 - **Full-disk encryption**: LUKS2 with argon2id, unlocked in the initramfs
 - **Binary packages** from the official Gentoo binhost (x86-64-v3 when your CPU supports it)
   and `gentoo-kernel-bin`, so installs and updates don't compile for hours
@@ -42,7 +42,7 @@ or plain `systemd`), plus these packages and their dependencies:
 | When | Packages |
 |---|---|
 | Always | `gentoo-kernel-bin`, `btrfs-progs`, `dosfstools`, `snapper`, `sudo`, `networkmanager`, `zram-generator`, `gentoolkit`, `bash-completion`; `cryptsetup` if encrypted |
-| Any desktop | `pipewire`, `wireplumber`, `firefox-bin`, `flatpak`, `noto`, `noto-emoji` |
+| Any desktop | `pipewire`, `wireplumber`, `firefox-bin`, `flatpak`, `noto`, `noto-emoji`, `btrfs-assistant` |
 | KDE Plasma | `plasma-meta`, `sddm`, `konsole`, `dolphin`, `kate`, `ark`, `spectacle`, `gwenview`, `okular` |
 | GNOME | `gnome`, `gdm` |
 | Depending on the hardware | `linux-firmware` and `sof-firmware` (and `intel-microcode`) except in VMs; `nvidia-drivers` for Turing or newer; `libva-intel-media-driver` for Intel graphics; `power-profiles-daemon` (and `thermald`) on laptops; `bluez`; `cups` with a desktop; `qemu-guest-agent`, `spice-vdagent` or `open-vm-tools` in VMs; `wireless-regdb` with Wi-Fi |
@@ -53,6 +53,22 @@ Hardware section shows each of the hardware options with the reason for its defa
 can switch it on or off. To see exactly what an install would run, including every `emerge`
 command, use `emergence plan my.toml`. An answers file can add packages with `extra_packages`
 under `[portage]`.
+
+### What's set up beyond a stock install
+
+Everything else is Gentoo's defaults. These are the deliberate additions, all plain
+configuration you can change or remove:
+
+- **Snapshots**: snapper configs for `/home` (hourly, cleaned up by count) and `/` (manual
+  checkpoints only), and snapper's timers enabled. Permissions are snapper's defaults:
+  `/home/.snapshots` is root's, and only root runs snapper. See "Snapshots and recovery".
+- **Btrfs Assistant** on desktops: a window for the snapshots we set up.
+- **Admins are the `wheel` group**: your user is in `wheel`, which may use sudo
+  (`/etc/sudoers.d/10-wheel`), and the root account is locked. On desktops, polkit is told the
+  same thing (`/etc/polkit-1/rules.d/10-admin.rules`): its default admin on Gentoo is root, so
+  with root locked, every "authenticate as administrator" prompt (Btrfs Assistant, system
+  settings) could never succeed. With the rule, those prompts ask for your own password, as
+  sudo does.
 
 ## Screenshots
 
@@ -93,20 +109,101 @@ After installing, it is plain Gentoo: update with `emerge -avuDN @world` as usua
 then delete it from the disk. If the LUKS header is ever damaged, that backup is the only way
 to recover the data.
 
-### Booting a snapshot
+### Snapshots and recovery
 
-snapper takes timeline snapshots of `/` (hourly, cleaned up automatically); `snapper list`
-shows them. If an update breaks the system:
+Three different things, for three different jobs:
 
-1. In the systemd-boot menu, select an entry and press `e`. Add
-   `rootflags=subvol=@/.snapshots/N/snapshot` to the command line, where `N` is the snapshot
-   number, and press Enter. The snapshot boots read-only.
-2. If it works, run `sudo snapper rollback` and reboot. snapper makes a writable copy of the
-   snapshot the new default, and every normal boot uses it from then on.
+| | What | Protects against |
+|---|---|---|
+| **Home snapshots** | automatic, hourly, read-only copies of `/home` | deleted or overwritten files, a broken app config |
+| **System checkpoints** | optional copies of `/` that you take by hand | a change to `/etc` you want to compare or undo by hand |
+| **Backups** | copies on another device (your job) | a dead disk, theft, a damaged filesystem |
 
-Kernels live on the ESP, not inside snapshots. For a snapshot taken before a kernel update,
-pick the older kernel's boot entry in step 1 (Gentoo keeps the previous kernel until you
-`emerge --depclean`), so the snapshot has the kernel's modules.
+**Home snapshots.** snapper snapshots `/home` every hour and keeps 24 hourly, 7 daily, 4 weekly
+and 3 monthly ones, deleting older ones automatically. That is a count, not a disk-space limit
+(see "Disk space"). They are in `/home/.snapshots`, which only root can open, so getting a file
+back takes sudo:
+
+```sh
+sudo snapper -c home list                                    # snapshots and when they were taken
+sudo ls /home/.snapshots/42/snapshot/alice/Documents          # look inside snapshot 42
+sudo cp -a /home/.snapshots/42/snapshot/alice/Documents/report.odt ~/Documents/report-old.odt
+sudo snapper -c home undochange 42..0 /home/alice/Documents/report.odt   # put it back in place
+```
+
+`cp -a` keeps the file's owner and permissions. `undochange 42..0` replaces the current file with
+the version from snapshot 42 (and brings it back if it was deleted). On KDE and GNOME, **Btrfs
+Assistant** does the same in a window: Unlock (it asks for your password), then Snapper,
+Browse/Restore, target `@home`, pick a snapshot, Browse, pick the file and Restore File (or Save a
+Copy). Use Browse for files: the Restore button next to it replaces the whole subvolume with the
+snapshot, the kind of rollback this setup does not support for `/`.
+
+Who sees what: `/home/.snapshots` (root only) is the one lock. The snapshots inside it are
+readable by everyone, as snapper makes them, and keep every file's owner and permissions as they
+were when they were taken. So a program that root opens one snapshot for can show a user their
+own old files with that user's permissions. That's how a snapshot browser can let users browse
+their own history without sudo. Only root runs snapper: snapper can let chosen users or groups
+use it without sudo, but its daemon runs as root, so anything running as such a user, malware
+included, could delete all snapshots or undo changes without a password.
+
+**System checkpoints.** Nothing snapshots `/` automatically: a snapshot can land in the middle of
+an `emerge`, and the kernels and initramfs on the EFI partition are not in it, so an old copy of
+`/` is not a dependable restore point. Before a big change you can take one by hand:
+
+```sh
+sudo snapper -c root create --description 'Before major system change'
+sudo snapper -c root create --cleanup-algorithm number --description '...'   # deleted once there are more than 10
+sudo snapper -c root list
+sudo snapper -c root status 5..0          # what changed since checkpoint 5
+sudo snapper -c root delete 5
+```
+
+A checkpoint is a read-only copy of `/` without `/home`, `/var/log`, the Portage tree and caches.
+Use it to see what changed and to copy single files back (`/.snapshots/5/snapshot/etc/...`). It
+is not a bootable or atomic system restore: it is not guaranteed to be consistent, it does not
+include the kernels, and restoring all of `/` from one is expert recovery work, done offline from
+a live system. `snapper rollback` is not supported. Snapshot 1 ("first root filesystem") is the
+running system itself and cannot be deleted.
+
+**Kernels.** Kernels and their initramfs live on the EFI partition, outside every snapshot, so
+no snapshot can bring back an old kernel. What Gentoo does with them (checked in a test VM):
+
+- A kernel update installs the new version next to the old one, each with its own boot menu
+  entry; the newest is the default. If a new kernel doesn't work, pick the previous one in the
+  boot menu.
+- `emerge --depclean` uninstalls every kernel but the newest. Portage never deletes kernel
+  modules, and nothing removes boot entries, so the old kernel's entry, its files on the EFI
+  partition and `/lib/modules/<version>` stay behind: it still boots, but no package owns it
+  any more.
+- To keep a known-good kernel installed, add its slot (its version) to @world:
+  `sudo emerge --noreplace sys-kernel/gentoo-kernel-bin:6.12.119`. Later,
+  `sudo emerge --deselect sys-kernel/gentoo-kernel-bin:6.12.119` lets depclean remove it.
+- To clean up an uninstalled kernel: `bootctl list` shows the entries;
+  `sudo kernel-install remove 6.12.119-gentoo-dist-bin` removes one from the EFI partition, then
+  `sudo rm -r /lib/modules/6.12.119-gentoo-dist-bin`. Never the running kernel (`uname -r`).
+
+**Disk space.** Snapshots share unchanged data with your files and only take space for what has
+changed or been deleted since they were taken. Big files that change or get deleted (VM images,
+game libraries, caches, downloaded models) can stay in snapshots for up to 3 months. snapper
+does not clean up by space here (that needs btrfs quotas, which are off), so if the disk fills,
+delete snapshots: `sudo snapper -c home delete 10-20`. A directory that is its own btrfs subvolume
+is not part of `/home` snapshots (snapshots don't include nested subvolumes), so
+`btrfs subvolume create ~/VMs` on an empty path is a deliberate way to keep big data out of them.
+
+**Backups.** Snapshots are on the same disk as your files. They don't help if the disk dies, is
+lost, or the filesystem is damaged. Keep backups somewhere else.
+
+**Installs made before December 2026** had hourly snapshots of `/` instead, and nothing changes
+on them automatically. To switch by hand (existing snapshots are kept):
+
+```sh
+sudo snapper -c home create-config /home
+sudo snapper -c home set-config TIMELINE_LIMIT_HOURLY=24 TIMELINE_LIMIT_DAILY=7 \
+    TIMELINE_LIMIT_WEEKLY=4 TIMELINE_LIMIT_MONTHLY=3 TIMELINE_LIMIT_YEARLY=0
+sudo snapper -c root set-config TIMELINE_CREATE=no ALLOW_GROUPS= SYNC_ACL=no
+sudo setfacl -b /.snapshots                # snapper leaves the old ACL for wheel behind
+sudo snapper -c root list                  # old timeline snapshots stay until you delete them
+```
 
 ## Development
 
@@ -131,10 +228,15 @@ vm/emvm live                         # boot the ISO in a window, with an empty 6
 vm/emvm boot                         # boot what you installed
 vm/emvm test vm/answers/none-luks.toml    # quickest full test: fresh disk, unattended install, boot check
 vm/emvm check vm/answers/none-luks.toml   # boot check only, on the disk from the last install
+vm/emvm check vm/answers/none-luks.toml kernels.sh   # what happens to an older kernel (needs network)
 vm/emvm auto vm/answers/kde-luks.toml     # unattended install only (watch it on the serial console)
 vm/emvm snap save installed          # snapshot the powered-off VM; `snap load installed` to go back
 vm/emvm reset                        # start over with an empty disk
 ```
+
+The boot check logs in over the serial console and runs `vm/checks/snapshots.sh` as root:
+snapshot configs and timers, recovering deleted and overwritten files, permissions with a second
+user, root checkpoints. It changes the test system.
 
 While an install runs in a test VM, its log is mirrored live to `work/vm/install.log` on the host
 (the serial console goes to `work/vm/serial-live.log`).
