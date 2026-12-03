@@ -14,7 +14,7 @@ few basics, review the plan, install.
 
 **A vanilla Gentoo system**, installed the way the [Gentoo Handbook](https://wiki.gentoo.org/wiki/Handbook:AMD64)
 describes, with a few choices made for you. Nothing of the installer stays behind: no scripts,
-wrappers or services of its own, only standard packages and configuration files. Where it
+wrappers or programs of its own, only official Gentoo packages and their configuration. Where it
 deviates from the Handbook, DESIGN.md says why.
 
 - **Btrfs** with hourly **snapper** snapshots of `/home`, for getting back deleted or
@@ -45,12 +45,16 @@ or plain `systemd`), plus these packages and their dependencies:
 | Any desktop | `pipewire`, `wireplumber`, `firefox-bin`, `flatpak`, `noto`, `noto-emoji`, `btrfs-assistant` |
 | KDE Plasma | `plasma-meta`, `sddm`, `konsole`, `dolphin`, `kate`, `ark`, `spectacle`, `gwenview`, `okular` |
 | GNOME | `gnome`, `gdm` |
-| Depending on the hardware | `linux-firmware` and `sof-firmware` (and `intel-microcode`) except in VMs; `nvidia-drivers` for Turing or newer; `libva-intel-media-driver` for Intel graphics; `power-profiles-daemon` (and `thermald`) on laptops; `bluez`; `cups` with a desktop; `qemu-guest-agent`, `spice-vdagent` or `open-vm-tools` in VMs; `wireless-regdb` with Wi-Fi |
+| Depending on the hardware | `linux-firmware` and `sof-firmware` (and `intel-microcode`) except in VMs; `nvidia-drivers` for Turing or newer; `libva-intel-media-driver` for Intel graphics; `power-profiles-daemon` (and `thermald`) on laptops; `bluez`; `cups`, `avahi` and `nss-mdns` with a desktop; `fprintd` if chosen for a detected fingerprint reader; `qemu-guest-agent`, `spice-vdagent` or `open-vm-tools` in VMs; `wireless-regdb` with Wi-Fi |
+| Extras, on by default | `eix`, `portage-utils`; with a desktop: `rtkit`, `ufw` |
+| Extras, if chosen | `fwupd`; `git` (for GURU); `git`, `ripgrep`, `wget`, `zip`, `unzip`, `rsync`, `pciutils`, `usbutils`, `smartmontools`; `openssh` |
 
 The lists are in [`src/emergence/packages.py`](src/emergence/packages.py), and the hardware
-rules in `features()` in [`src/emergence/tuning.py`](src/emergence/tuning.py). The installer's
-Hardware section shows each of the hardware options with the reason for its default, and you
-can switch it on or off. To see exactly what an install would run, including every `emerge`
+rules and Extras in `features()` and `setup_features()` in
+[`src/emergence/tuning.py`](src/emergence/tuning.py). The installer's Hardware and Extras sections
+show each option with the reason for its default, and you can switch it on or off. Options that
+compile say so and are off by default; the exceptions are `rtkit` (sound) and `btrfs-assistant`,
+small builds for things a desktop needs. To see exactly what an install would run, including every `emerge`
 command, use `emergence plan my.toml`. An answers file can add packages with `extra_packages`
 under `[portage]`.
 
@@ -69,6 +73,34 @@ configuration you can change or remove:
   with root locked, every "authenticate as administrator" prompt (Btrfs Assistant, system
   settings) could never succeed. With the rule, those prompts ask for your own password, as
   sudo does.
+- **Extras** (the Extras section; each can be turned off there, and undone later as
+  `~/gentoo-next-steps.md` on the new system describes):
+  - **Sound for every user** (desktops): PipeWire's user services enabled for all users
+    (`systemctl --global enable`; presets only cover system services, so there was no sound),
+    and `rtkit` for real-time audio.
+  - **Private home directories**: `HOME_MODE 0700` in `/etc/login.defs`, so homes are 700 instead
+    of 755 and other accounts (including services) can't read your files.
+  - **`zz-autounmask`** files in `package.use/` and `package.accept_keywords/`, where
+    `--autounmask-write` then puts its proposals.
+  - **Portage tools**: `eix` (with its database built) and `portage-utils`.
+  - **Flathub** (desktops): the remote `flatpak` needs to install anything.
+  - **Firewall** (desktops): `ufw` enabled with its defaults (incoming connections blocked);
+    printing opens mDNS (5353/udp), SSH opens 22/tcp.
+  - **Prebuilt QtWebEngine** (desktops): `dev-qt/qtwebengine bindist`, as the binhost builds it,
+    so apps that embed it don't start a 1-2 hour compile. It can't play H.264/AAC.
+  - Off by default: hardware video decoding in Mesa (`media-libs/mesa vaapi`: Mesa then compiles
+    on every update), `fwupd` (compiles), GURU (enabled only: `repos.conf/guru.conf`), command-line
+    tools, `editor no` for systemd-boot, and the SSH server.
+- **Printing** (with a desktop): your user is in `lpadmin`, so managing printers doesn't ask for
+  root's password; `avahi` and `nss-mdns` find network printers and `.local` names
+  (`mdns_minimal` on the `hosts:` line), systemd-resolved's own mDNS is off
+  (`/etc/systemd/resolved.conf.d/mdns.conf`), and `INSTALL_MASK` keeps avahi from advertising SSH.
+- **SSH server** (if chosen under SSH): a drop-in `/etc/ssh/sshd_config.d/10-local.conf` with no
+  root login and, when you give public keys, no password logins; the keys go in
+  `~/.ssh/authorized_keys`.
+- **Network** (if you give a static address): a NetworkManager connection,
+  `/etc/NetworkManager/system-connections/wired-static.nmconnection`. DHCP otherwise.
+- **More languages** (if you add them under Language): extra lines in `/etc/locale.gen`.
 - **GNOME: `net-libs/ngtcp2 gnutls`** (`/etc/portage/package.use/gnome`). GNOME's settings pull
   in samba, which needs ngtcp2 built with gnutls, and the gnome profile doesn't enable that, so
   `emerge gnome` stops and asks for it. Installing GNOME by hand, you'd add the same line. The
@@ -76,9 +108,11 @@ configuration you can change or remove:
 
 ## Screenshots
 
+![Extras: what the installer sets up beyond a stock install, each on or off, with what compiles marked](docs/screenshots/extras.png)
+
 ![Time zone picker filtered by "new"](docs/screenshots/timezone.png)
 
-![Review screen with the summary and all 19 steps](docs/screenshots/review.png)
+![Review screen with the summary and all the steps](docs/screenshots/review.png)
 
 ![Install screen while mesa compiles](docs/screenshots/installing.png)
 
@@ -102,7 +136,16 @@ emergence hardware                 # detected hardware and the build settings it
 emergence plan my.toml             # show exactly what an install would do
 emergence install my.toml --yes    # unattended install
 emergence install my.toml --resume # continue after fixing a failure
+emergence rescue                   # unlock and mount an installed system, and get a shell in it
 ```
+
+If an install step fails in the TUI, **S** opens a shell (in the new system once it exists there)
+to fix the problem, and **R** retries from the failed step.
+
+**Rescue:** `emergence rescue` on the live ISO finds the installed system, asks for the encryption
+passphrase, mounts it as its own fstab says, and gives you a root shell in it (a chroot). When
+you exit, it unmounts and locks it again. With several installs, pass the disk:
+`emergence rescue /dev/nvme0n1`.
 
 During an install, Alt+F2 shows htop and Alt+F3 the full install log (Alt+F1 returns to the
 installer); Alt+F4 and up are root shells.
@@ -240,7 +283,10 @@ vm/emvm reset                        # start over with an empty disk
 
 The boot check logs in over the serial console and runs `vm/checks/snapshots.sh` as root:
 snapshot configs and timers, recovering deleted and overwritten files, permissions with a second
-user, root checkpoints. It changes the test system.
+user, root checkpoints. It changes the test system. `vm/emvm check ANSWERS setup.sh` checks the
+Extras instead (read-only): private homes, eix, and with a desktop sound, Flathub, the firewall
+and printing; SSH and the static address where the answers file asks for them
+(`none-plain.toml` does).
 
 While an install runs in a test VM, its log is mirrored live to `work/vm/install.log` on the host
 (the serial console goes to `work/vm/serial-live.log`).

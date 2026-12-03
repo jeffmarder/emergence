@@ -338,7 +338,7 @@ class HardwareEditor(Editor):
             r = resolve(app)
         except TU.TuningError:
             return "check settings", False
-        n = len(r.enabled())
+        n = len([f for f in r.enabled() if f.group == TU.HARDWARE])
         return f"{r.binhost} · {n} extra{'s' if n != 1 else ''}", True
 
     @classmethod
@@ -347,7 +347,7 @@ class HardwareEditor(Editor):
             r = resolve(app)
         except TU.TuningError as e:
             return f"[ansi_bright_red]{esc(e)}[/]"
-        enabled = [f.label for f in r.enabled()]
+        enabled = [f.label for f in r.enabled() if f.group == TU.HARDWARE]
         native = app.cfg.tuning.cpu_flags is C.CpuFlags.NATIVE
         return (f"Detected   {esc(app.host.summary())}\n\n"
                 f"Packages   binary packages from the {esc(r.binhost)} binhost\n"
@@ -371,7 +371,8 @@ class HardwareEditor(Editor):
                                 "compile locally on every update", on=native),
                 ], radio=True, id="cpuflags")
             yield Label("Hardware support:", classes="section")
-            self._shown = [f for f in r.features if f.applicable or f.key == "printing"]
+            self._shown = [f for f in r.features
+                           if f.group == TU.HARDWARE and (f.applicable or f.key == "printing")]
             yield ChoiceList([Choice(f.key, f.label, f.reason + (f"; {f.cost}" if f.cost else ""), f.enabled)
                               for f in self._shown], id="features")
             if r.video_cards:
@@ -393,6 +394,167 @@ class HardwareEditor(Editor):
         auto = " ".join(TU.l10n_for_locale(self.wiz.cfg.system.locale))
         t.l10n = "auto" if l10n == auto else l10n
         return section_errors(self.wiz.cfg, "tuning.")
+
+
+class ExtrasEditor(Editor):
+    """Setup of the installed software beyond the Handbook (tuning.setup_features)."""
+
+    KEY, LABEL = "extras", "Extras"
+    KEYS = "space toggle · enter or ctrl+s save · esc cancel"
+
+    @classmethod
+    def _features(cls, app) -> list[TU.Feature]:
+        try:
+            r = resolve(app)
+        except TU.TuningError:
+            return []
+        # SSH has a section of its own (with the public key).
+        return [f for f in r.features if f.group == TU.SETUP and f.key != "ssh"]
+
+    @classmethod
+    def summary(cls, app):
+        on = [f for f in cls._features(app) if f.enabled]
+        return f"{len(on)} on", True
+
+    @classmethod
+    def preview(cls, app):
+        feats = cls._features(app)
+        lines = []
+        for f in feats:
+            if not (f.applicable or f.enabled):
+                continue
+            mark = "[ansi_green]on[/] " if f.enabled else muted("off")
+            cost = " · [ansi_yellow]compiles[/]" if f.cost and f.enabled else ""
+            lines.append(f"  {mark} {esc(f.label)}{cost}")
+        return ("Setup of the installed software beyond a stock install: on by default where it makes "
+                "a desktop work, off where it's optional or compiles.\n\n" + "\n".join(lines)
+                + "\n\n" + muted("How to undo each one later is in ~/gentoo-next-steps.md on the new "
+                                   "system."))
+
+    def body(self):
+        self._shown = [f for f in self._features(self.wiz) if f.applicable or f.enabled]
+        with VerticalScroll():
+            yield Label("Set up on the new system:", classes="section")
+            yield ChoiceList([Choice(f.key, f.label, f.reason + (f"; {f.cost}" if f.cost else ""), f.enabled)
+                              for f in self._shown], id="extras")
+
+    def save(self):
+        extras = self.query_one("#extras", ChoiceList)
+        for f in self._shown:
+            setattr(self.wiz.cfg.setup, f.key, C.Toggle.YES if extras.value(f.key) else C.Toggle.NO)
+        return section_errors(self.wiz.cfg, "setup.")
+
+
+# --------------------------------------------------------------------------- network and SSH
+
+
+class NetworkEditor(Editor):
+    KEY, LABEL = "network", "Network"
+    KEYS = "space choose · tab next field · enter save · esc cancel"
+
+    @classmethod
+    def summary(cls, app):
+        n = app.cfg.network
+        return (n.address if n.address else "automatic (DHCP)"), True
+
+    @classmethod
+    def preview(cls, app):
+        n = app.cfg.network
+        if n.address:
+            state = (f"[b]static[/b] {esc(n.address)}" + (f", gateway {esc(n.gateway)}" if n.gateway else "")
+                     + (f", DNS {esc(' '.join(n.dns))}" if n.dns else ""))
+        else:
+            state = "[b]automatic[/b] (DHCP)"
+        return (f"Wired network   {state}\n\n"
+                "NetworkManager configures the network. Wired connections use DHCP unless you give "
+                "a static address here (servers, mostly). Wi-Fi is set up after installing, in the "
+                "desktop or with nmtui.\n\n"
+                + muted("A static address is saved as /etc/NetworkManager/system-connections/"
+                        "wired-static.nmconnection; delete it to go back to DHCP."))
+
+    def body(self):
+        n = self.wiz.cfg.network
+        yield ChoiceList([Choice("dhcp", "Automatic (DHCP, recommended)", on=not n.address),
+                          Choice("static", "Static address", on=bool(n.address))], radio=True, id="mode")
+        yield Field("Address", n.address, id="address", placeholder="192.168.1.20/24")
+        yield Field("Gateway", n.gateway, id="gateway", placeholder="192.168.1.1")
+        yield Field("DNS", " ".join(n.dns), id="dns", placeholder="e.g. 192.168.1.1 9.9.9.9")
+
+    def on_mount(self):
+        self._toggle(bool(self.wiz.cfg.network.address))
+
+    @on(ChoiceList.Changed, "#mode")
+    def _changed(self, event):
+        self._toggle(event.choice_list.selected() == "static")
+
+    def _toggle(self, static: bool):
+        for id_ in ("#address-field", "#gateway-field", "#dns-field"):
+            self.query_one(id_).display = static
+
+    def save(self):
+        n = self.wiz.cfg.network
+        if self.query_one("#mode", ChoiceList).selected() == "dhcp":
+            n.address, n.gateway, n.dns = "", "", []
+            return []
+        n.address = self.query_one("#address", Input).value.strip()
+        n.gateway = self.query_one("#gateway", Input).value.strip()
+        n.dns = self.query_one("#dns", Input).value.replace(",", " ").split()
+        if not n.address:
+            return ["network.address: enter an address such as 192.168.1.20/24"]
+        return section_errors(self.wiz.cfg, "network.")
+
+
+class SshEditor(Editor):
+    KEY, LABEL = "ssh", "SSH"
+    KEYS = "space choose · tab next field · enter save · esc cancel"
+
+    @classmethod
+    def summary(cls, app):
+        if app.cfg.setup.ssh is not C.Toggle.YES:
+            return "off", True
+        n = len(app.cfg.user.ssh_keys)
+        return (f"on · {n} key{'s' if n != 1 else ''}" if n else "on · password"), True
+
+    @classmethod
+    def preview(cls, app):
+        on = app.cfg.setup.ssh is C.Toggle.YES
+        keys = app.cfg.user.ssh_keys
+        state = "[b]off[/b]" if not on else (
+            f"[b]on[/b], {len(keys)} public key(s), no password logins" if keys
+            else "[b]on[/b], password logins (no key given)")
+        return (f"SSH server   {state}\n\n"
+                "OpenSSH, so you can log in to this machine from others as your user. Root can't log "
+                "in (its account is locked). With a public key, only that key works; without one, "
+                "your password does, until you add a key to ~/.ssh/authorized_keys.\n\n"
+                "Paste one public key here (the line from ~/.ssh/id_ed25519.pub). More keys can be "
+                "listed in an answers file (user.ssh_keys). With the firewall on, port 22 is opened.")
+
+    def body(self):
+        on = self.wiz.cfg.setup.ssh is C.Toggle.YES
+        keys = self.wiz.cfg.user.ssh_keys
+        yield ChoiceList([Choice("no", "No SSH server", on=not on),
+                          Choice("yes", "SSH server (OpenSSH)", on=on)], radio=True, id="ssh")
+        yield Field("Public key", keys[0] if keys else "", id="sshkey",
+                    placeholder="ssh-ed25519 AAAA... (optional)")
+
+    def on_mount(self):
+        self._toggle(self.wiz.cfg.setup.ssh is C.Toggle.YES)
+
+    @on(ChoiceList.Changed, "#ssh")
+    def _changed(self, event):
+        self._toggle(event.choice_list.selected() == "yes")
+
+    def _toggle(self, on: bool):
+        self.query_one("#sshkey-field").display = on
+
+    def save(self):
+        cfg = self.wiz.cfg
+        on = self.query_one("#ssh", ChoiceList).selected() == "yes"
+        cfg.setup.ssh = C.Toggle.YES if on else C.Toggle.NO
+        if on:
+            key = self.query_one("#sshkey", Input).value.strip()
+            cfg.user.ssh_keys = [key, *cfg.user.ssh_keys[1:]] if key else cfg.user.ssh_keys[1:]
+        return section_errors(cfg, "user.ssh_keys")
 
 
 # --------------------------------------------------------------------------- keyboard, language, time zone
@@ -502,19 +664,28 @@ class LanguageEditor(Editor):
 
     @classmethod
     def preview(cls, app):
-        return (f"Locale   [b]{esc(app.cfg.system.locale)}[/b]\n\n"
+        extra = app.cfg.system.extra_locales
+        also = f"\nAlso          {esc(' '.join(extra))}" if extra else ""
+        return (f"Locale   [b]{esc(app.cfg.system.locale)}[/b]{also}\n\n"
                 "The system language and formats (LANG). Translations and spell checking for it "
-                "are set under Hardware (L10N).")
+                "are set under Hardware (L10N).\n\n"
+                "Other languages people on this computer use can be added under \"Also\": they are "
+                "generated too (locale.gen), so each user can pick them, without extra compiling.")
 
     def body(self):
         yield Picker([(x, esc(x)) for x in available_locales()], self.wiz.cfg.system.locale,
                      filter=True, id="locale")
+        yield Field("Also", " ".join(self.wiz.cfg.system.extra_locales), id="extra-locales",
+                    placeholder="optional, e.g. de_DE.UTF-8 fr_FR.UTF-8")
 
     def pick(self, value):
         self.wiz.cfg.system.locale = value
 
     def save(self):
-        return section_errors(self.wiz.cfg, "system.locale")
+        s = self.wiz.cfg.system
+        s.extra_locales = [x for x in self.query_one("#extra-locales", Input).value.replace(",", " ").split()
+                           if x != s.locale]
+        return section_errors(self.wiz.cfg, "system.locale", "system.extra_locales")
 
 
 class TimezoneEditor(Editor):
@@ -614,7 +785,7 @@ class AccountEditor(Editor):
 SECTIONS: list[type[Editor] | None] = [
     KeyboardEditor, None,
     DiskEditor, EncryptionEditor, SwapEditor, None,
-    DesktopEditor, HardwareEditor, None,
-    LanguageEditor, TimezoneEditor, HostnameEditor, None,
+    DesktopEditor, HardwareEditor, ExtrasEditor, None,
+    LanguageEditor, TimezoneEditor, HostnameEditor, NetworkEditor, SshEditor, None,
     AccountEditor, None,
 ]

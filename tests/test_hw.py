@@ -115,8 +115,8 @@ def test_chassis_type_laptop(tmp_path):
         ({"sys_vendor": "VMware, Inc."}, V3_FLAGS + " hypervisor", "vmware"),
         ({"sys_vendor": "innotek GmbH", "product_name": "VirtualBox"}, V3_FLAGS, "virtualbox"),
         ({"sys_vendor": "Microsoft Corporation", "product_name": "Virtual Machine"}, V3_FLAGS, "hyperv"),
-        ({"sys_vendor": "Framework"}, V3_FLAGS + " hypervisor", "other"),
-        ({"sys_vendor": "Framework"}, V3_FLAGS, "none"),
+        ({"sys_vendor": "Example Computer Inc."}, V3_FLAGS + " hypervisor", "other"),
+        ({"sys_vendor": "Example Computer Inc."}, V3_FLAGS, "none"),
     ],
 )
 def test_detect_virt(tmp_path, dmi, flags, expected):
@@ -143,3 +143,17 @@ def test_empty_root_does_not_crash(tmp_path):
 )
 def test_partition_path(disk, n, expected):
     assert hw.partition_path(disk, n) == expected
+
+
+def test_fingerprint_reader_detection(tmp_path):
+    def usb(name, vendor, product):
+        d = tmp_path / "sys/bus/usb/devices" / name
+        d.mkdir(parents=True)
+        (d / "idVendor").write_text(vendor + "\n")
+        (d / "idProduct").write_text(product + "\n")
+
+    usb("1-1", "1d6b", "0002")  # root hub
+    usb("1-2", "04f3", "2a2b")  # Elan touchscreen
+    assert not hw.detect_fingerprint(tmp_path)
+    usb("1-3", "27c6", "609c")  # Goodix
+    assert hw.detect_fingerprint(tmp_path)

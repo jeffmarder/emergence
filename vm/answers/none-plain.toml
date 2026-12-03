@@ -1,4 +1,6 @@
 # Unattended VM test: minimal system without a desktop, unencrypted. Fastest smoke test.
+# Also the server options: SSH with a key, the firewall, and a static address (QEMU's user
+# network: 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3). `vm/emvm check ... setup.sh` checks them.
 desktop = "none"
 
 [disk]
@@ -10,6 +12,17 @@ hostname = "emergence-min"
 
 [user]
 username = "tester"
+# A throwaway key: its private half is not kept anywhere.
+ssh_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFUObIa3SeqH4GbghhRjoitcNcS5R9ZCJi0ylMo96z+Y emvm-test"]
+
+[setup]
+ssh = "yes"
+firewall = "yes"
+
+[network]
+address = "10.0.2.15/24"
+gateway = "10.0.2.2"
+dns = ["10.0.2.3"]
 
 [portage]
 binhost = "x86-64"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from pathlib import Path
 
 from rich.text import Text
 from textual import on, work
@@ -15,7 +16,9 @@ from textual.screen import Screen
 from textual.widgets import Input, RichLog, Static
 
 from .. import config as C
+from .. import tuning as TU
 from ..executor import Event, Executor
+from ..layout import TARGET
 from ..monitor import (
     EmergeProgress,
     LogFollower,
@@ -42,7 +45,12 @@ class ReviewScreen(Screen):
         cfg = self.wiz.cfg
         plan = build_plan(cfg, self.wiz.host)
         tun = resolve(self.wiz)
-        hardware = ", ".join(f.label.split(" (")[0] for f in tun.enabled() if f.key != "wifi")
+        hardware = ", ".join(f.label.split(" (")[0] for f in tun.enabled()
+                             if f.group == TU.HARDWARE and f.key != "wifi")
+        extras = ", ".join(f.label.split(" (")[0] for f in tun.enabled() if f.group == TU.SETUP)
+        net = cfg.network
+        network = (f"static {net.address}" + (f" via {net.gateway}" if net.gateway else "")
+                   if net.address else "DHCP")
         swap = "zram" + (f" + {cfg.disk.swapfile_gib} GiB swapfile" if cfg.disk.swapfile_gib else "")
         cpu = "native" if cfg.tuning.cpu_flags is C.CpuFlags.NATIVE else "matching the binhost"
         disk = Text.assemble((cfg.disk.device, "bold"), "  ", ("will be erased", "bright_red"))
@@ -54,11 +62,13 @@ class ReviewScreen(Screen):
             ("Desktop", desktop_name(cfg.desktop)),
             ("Hostname", cfg.system.hostname),
             ("Time zone", cfg.system.timezone),
-            ("Language", cfg.system.locale),
+            ("Language", " ".join([cfg.system.locale, *cfg.system.extra_locales])),
             ("Keyboard", f"{cfg.system.keymap} (desktop: {cfg.system.xkb_layout})"),
             ("User", f"{cfg.user.username} (sudo)"),
             ("Packages", f"{tun.binhost} binhost, -march={tun.march}, CPU_FLAGS_X86 {cpu}"),
             ("Hardware", hardware or "nothing extra"),
+            ("Extras", extras or "none"),
+            ("Network", network),
         ], key_width=10, key_style="bright_black")
         steps = grid([(f"{i:2}.", s.title) for i, s in enumerate(plan.steps, 1)],
                      key_width=3, key_style="bright_black")
@@ -108,6 +118,8 @@ class InstallScreen(Screen):
 
     BINDINGS = [
         Binding("r", "reboot", "reboot", show=False),
+        Binding("r", "retry", "retry", show=False),
+        Binding("s", "shell", "shell", show=False),
         Binding("q", "quit", "quit", show=False),
         Binding("b", "toggle_log", "switch log", show=False),
     ]
@@ -162,7 +174,8 @@ class InstallScreen(Screen):
         if self.done:
             text = "r reboot · q quit"
         elif self.failed:
-            text = "q quit · b switch log"
+            shell = "" if self.wiz.demo else "s shell · "
+            text = f"{shell}r retry from the failed step · q quit · b switch log"
         else:
             consoles = "" if self.wiz.demo else " · Alt+F2 htop · Alt+F3 full log"
             text = f"b switch log{consoles} · ctrl+q quits (the install stops)"
@@ -268,7 +281,7 @@ class InstallScreen(Screen):
             self._show_build(False)
 
     @work(thread=True, exclusive=True)
-    def install(self) -> None:
+    def install(self, resume: bool = False) -> None:
         app = self.wiz
         ex = Executor(
             self.plan,
@@ -278,7 +291,8 @@ class InstallScreen(Screen):
             listener=lambda e: app.call_from_thread(self.show_install_event, e),
         )
         try:
-            ex.run()
+            # A dry run (demo) keeps no journal to resume from: it starts over.
+            ex.run(resume=resume and not app.demo)
         except Exception as e:  # also reported via the "error" event
             app.call_from_thread(self.finished, False, str(e))
         else:
@@ -317,9 +331,10 @@ class InstallScreen(Screen):
             # The error can span several lines (preflight lists every problem): show it all in the log.
             self.failed = True
             first = error.splitlines()[0].rstrip(":") if error else "unknown error"
+            fix = "" if self.wiz.demo else "S opens a shell to fix it, "
             status.update(Content.from_markup(
-                f"[ansi_bright_red]Installation failed:[/] {esc(first)}. Details in the log; "
-                "full log: /var/log/emergence/install.log"))
+                f"[ansi_bright_red]Installation failed:[/] {esc(first)}. Details in the log "
+                f"(full log: /var/log/emergence/install.log). {fix}R retries from the failed step."))
             self.query_one("#log", RichLog).write(Text("!!! " + (error or "unknown error"), style="bold red"))
             if self.progress.current is None or self.progress.current.binary:
                 self._show_build(False)  # a failed source build keeps its build log in view
@@ -331,9 +346,42 @@ class InstallScreen(Screen):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "reboot":
             return self.done
+        if action == "retry":
+            return self.failed
+        if action == "shell":
+            return self.failed and not self.wiz.demo
         if action == "quit":
             return self.done or self.failed
         return True
+
+    def action_shell(self) -> None:
+        """A root shell to fix what failed: in the new system (chroot) once it is set up there,
+        else on the live system. The install continues with R afterwards."""
+        in_target = (Path(TARGET) / "proc/self").exists()
+        if in_target:
+            banner = (f"Shell in the new system (chroot {TARGET}). Fix the problem, then type 'exit'"
+                      " to return to the installer and press R to retry.")
+            cmd = ["chroot", TARGET, "/bin/bash", "--login"]
+        else:
+            banner = ("Shell on the live system. Fix the problem, then type 'exit' to return to the"
+                      " installer and press R to retry.")
+            cmd = ["/bin/bash", "--login"]
+        with self.app.suspend():
+            print(f"\n{banner}\nInstall log: /var/log/emergence/install.log\n", flush=True)
+            subprocess.run(cmd, env={"TERM": "linux", "HOME": "/root", "PS1": r"(fix) \w # ",
+                                     "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+        self.refresh()
+
+    def action_retry(self) -> None:
+        """Run the install again from the step that failed (the executor's journal)."""
+        self.failed = False
+        self.query_one("#log", RichLog).write(Text("==> retrying from the failed step", style="bold"))
+        self.query_one("#status", Static).update("Retrying…")
+        self.step_started = self.last_activity = time.monotonic()
+        self.ticker = self.set_interval(1.0, self._tick)
+        self._keys()
+        self._render_steps()
+        self.install(resume=True)
 
     def action_reboot(self) -> None:
         if not self.wiz.demo:

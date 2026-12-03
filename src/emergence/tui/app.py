@@ -330,7 +330,9 @@ def _friendly(error: str) -> str:
     """'user.username: must ...' -> 'Account: must ...' for the install checklist."""
     names = {"disk.device": "Disk", "disk.swapfile_gib": "Swap", "system.hostname": "Hostname",
              "system.timezone": "Time zone", "system.locale": "Language", "system.keymap": "Keyboard",
-             "system.xkb_layout": "Keyboard", "user.": "Account", "tuning.": "Hardware"}
+             "system.xkb_layout": "Keyboard", "system.extra_locales": "Language",
+             "user.ssh_keys": "SSH", "user.": "Account", "tuning.": "Hardware", "setup.": "Extras",
+             "network.": "Network"}
     field, _, msg = error.partition(": ")
     if field == "secrets":
         return ("Encryption: " if "encryption" in msg else "Account: ") + msg

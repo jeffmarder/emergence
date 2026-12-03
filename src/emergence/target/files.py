@@ -1,17 +1,34 @@
 """Configuration files written into the target system.
 
-Only stock configuration: no scripts, wrappers or units of our own are installed, so the result
-is a plain Gentoo system (see DESIGN.md, "Vanilla Gentoo").
+Configuration of installed packages only: no scripts, wrappers or programs of our own, so the
+result is a plain Gentoo system (see DESIGN.md, "Vanilla Gentoo").
 """
 
 from __future__ import annotations
 
 
-def loader_conf(timeout: int) -> str:
-    # The menu editor is left at systemd-boot's default (enabled): `e` on an entry adds kernel
-    # parameters for recovery (systemd.unit=emergency.target, nomodeset). It does not get past
-    # LUKS, which still asks for the passphrase. `editor no` here turns it off.
-    return f"timeout {timeout}\nconsole-mode keep\n"
+def loader_conf(timeout: int, lock_editor: bool = False) -> str:
+    # The menu editor is left at systemd-boot's default (enabled) unless locked under Extras:
+    # `e` on an entry adds kernel parameters for recovery (systemd.unit=emergency.target,
+    # nomodeset). It does not get past LUKS, which still asks for the passphrase.
+    return f"timeout {timeout}\nconsole-mode keep\n" + ("editor no\n" if lock_editor else "")
+
+
+# A static wired address (NetworkManager keyfile). Without interface-name it applies to the
+# first wired device NetworkManager finds; it is preferred over the automatic DHCP profile.
+NM_STATIC_PATH = "/etc/NetworkManager/system-connections/wired-static.nmconnection"
+
+
+def nm_static_connection(net) -> str:
+    """`net` is a config.NetworkConfig with an address."""
+    addr = net.address + (f",{net.gateway}" if net.gateway else "")
+    dns = "".join(f"{d};" for d in net.dns)
+    return (
+        "[connection]\nid=Wired (static)\ntype=ethernet\nautoconnect=true\nautoconnect-priority=10\n\n"
+        "[ethernet]\n\n"
+        f"[ipv4]\nmethod=manual\naddress1={addr}\n" + (f"dns={dns}\nignore-auto-dns=true\n" if dns else "")
+        + "\n[ipv6]\nmethod=auto\n"
+    )
 
 
 # Snapper's config for / : manual checkpoints only. Timeline snapshots of / are off because one

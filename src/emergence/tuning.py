@@ -114,18 +114,33 @@ def l10n_for_locale(locale: str) -> tuple[str, ...]:
     return (lang, f"{lang}-{region}") if region else (lang,)
 
 
+HARDWARE, SETUP = "hardware", "setup"
+
+
 @dataclass(frozen=True)
 class Feature:
-    key: str  # matches the TuningConfig field name
+    """Something the installer adds beyond the Handbook's steps: shown with its reason in the
+    TUI, switchable there, and undoable later with ordinary tools (`undo`)."""
+
+    key: str  # matches the TuningConfig (hardware) or SetupConfig (setup) field name
     label: str
     enabled: bool
     reason: str  # why it is (or isn't) recommended
-    cost: str = ""  # extra local compiling, if any
+    cost: str = ""  # the local compiling it causes; empty when everything stays prebuilt
     applicable: bool = True  # False: hidden in the TUI unless forced on in the config
+    group: str = HARDWARE  # HARDWARE (TuningConfig) or SETUP (SetupConfig)
+    undo: str = ""  # how to reverse it on the installed system
     packages: tuple[str, ...] = ()
     services: tuple[str, ...] = ()
+    user_services: tuple[str, ...] = ()  # enabled for every user (systemctl --global)
+    groups: tuple[str, ...] = ()  # extra groups for the created user
     package_use: tuple[str, ...] = ()
     package_license: tuple[str, ...] = ()
+    # (path, content, mode) on the target. Files under /etc/portage are written before packages
+    # are installed, the rest after.
+    files: tuple[tuple[str, str, int], ...] = ()
+    commands: tuple[tuple[str, ...], ...] = ()  # run in the chroot after packages are installed
+    firewall: tuple[str, ...] = ()  # ufw rules to allow (e.g. "22/tcp"), if the firewall is on
 
 
 @dataclass(frozen=True)
@@ -160,6 +175,30 @@ class Resolved:
 
     def services(self) -> list[str]:
         return [s for f in self.enabled() for s in f.services]
+
+    def user_services(self) -> list[str]:
+        return [s for f in self.enabled() for s in f.user_services]
+
+    def groups(self) -> list[str]:
+        return [g for f in self.enabled() for g in f.groups]
+
+    def is_on(self, key: str) -> bool:
+        return any(f.key == key for f in self.enabled())
+
+    def portage_files(self) -> list[tuple[str, str, int]]:
+        """Feature files under /etc/portage: written before any package is installed."""
+        return [x for f in self.enabled() for x in f.files if x[0].startswith("/etc/portage/")]
+
+    def setup_files(self) -> list[tuple[str, str, int]]:
+        return [x for f in self.enabled() for x in f.files if not x[0].startswith("/etc/portage/")]
+
+    def setup_commands(self) -> list[tuple[str, ...]]:
+        """Chroot commands after the packages are installed, then the firewall."""
+        cmds = [c for f in self.enabled() for c in f.commands]
+        if self.is_on("firewall"):
+            cmds += [ufw_allow(rule) for f in self.enabled() for rule in f.firewall]
+            cmds.append(UFW_ENABLE)
+        return cmds
 
     def make_conf(self) -> str:
         rust = '\nRUSTFLAGS="${RUSTFLAGS} -C target-cpu=native"' if self.march == "native" else ""
@@ -293,7 +332,7 @@ def features(cfg: InstallConfig, hw: Hardware) -> tuple[Feature, ...]:
         "video_acceleration", "Hardware video decoding (Intel VA-API driver)",
         _choose(t.video_acceleration, intel_gpu and gui),
         "Intel graphics detected" if intel_gpu else "only needed for Intel graphics "
-        "(AMD and NVIDIA decoding work out of the box)",
+        "(for AMD, see Hardware video decoding in Mesa under Extras)",
         cost="not on the binhost: compiled locally (~5 minutes)",
         applicable=intel_gpu,
         packages=("media-libs/libva-intel-media-driver",),
@@ -329,9 +368,34 @@ def features(cfg: InstallConfig, hw: Hardware) -> tuple[Feature, ...]:
     ))
 
     out.append(Feature(
-        "printing", "Printing (CUPS)", _choose(t.printing, gui),
-        "standard on desktops" if gui else "not needed on a system without a desktop",
-        packages=("net-print/cups",), services=("cups.socket",),
+        "printing", "Printing (CUPS) and network printer discovery", _choose(t.printing, gui),
+        ("standard on desktops; you can manage printers without the root password (lpadmin), and "
+         "printers and .local names on the network are found (avahi)") if gui
+        else "not needed on a system without a desktop",
+        undo=("gpasswd -d USER lpadmin; systemctl disable cups.socket avahi-daemon; remove "
+              "mdns_minimal from the hosts: line in /etc/nsswitch.conf and delete "
+              f"{RESOLVED_MDNS_PATH}; emerge --deselect net-print/cups net-dns/avahi "
+              "sys-auth/nss-mdns && emerge --depclean"),
+        packages=("net-print/cups", "net-dns/avahi", "sys-auth/nss-mdns"),
+        services=("cups.socket", "avahi-daemon"),
+        groups=("lpadmin",),
+        files=(
+            (RESOLVED_MDNS_PATH, RESOLVED_MDNS, 0o644),
+            (AVAHI_ENV_PATH, AVAHI_ENV, 0o644),
+            (AVAHI_PACKAGE_ENV_PATH, AVAHI_PACKAGE_ENV, 0o644),
+        ),
+        commands=(("sed", "-i", NSSWITCH_MDNS_SED, "/etc/nsswitch.conf"),),
+        firewall=("5353/udp",),
+    ))
+
+    out.append(Feature(
+        "fingerprint", "Fingerprint reader (fprintd)",
+        _choose(t.fingerprint, False) and hw.has_fingerprint,
+        "fingerprint reader detected: enroll a finger in the desktop's settings" if hw.has_fingerprint
+        else "no fingerprint reader detected",
+        applicable=hw.has_fingerprint,
+        undo="emerge --deselect sys-auth/fprintd && emerge --depclean",
+        packages=("sys-auth/fprintd",),
     ))
 
     guest = VM_GUEST.get(hw.virt)
@@ -355,6 +419,222 @@ def features(cfg: InstallConfig, hw: Hardware) -> tuple[Feature, ...]:
     return tuple(out)
 
 
+# --------------------------------------------------------------------------- setup features
+
+# Printing: avahi does mDNS (printer discovery, .local names), so systemd-resolved's own mDNS
+# responder, on by default in Gentoo's build, is turned off: the two would share port 5353.
+RESOLVED_MDNS_PATH = "/etc/systemd/resolved.conf.d/mdns.conf"
+RESOLVED_MDNS = """\
+# avahi answers mDNS on this machine (printer discovery, .local names); two responders
+# would compete for port 5353.
+[Resolve]
+MulticastDNS=no
+"""
+# avahi would advertise SSH and SFTP on the network whether or not sshd runs. INSTALL_MASK keeps
+# those two service files out, also across avahi updates.
+AVAHI_ENV_PATH = "/etc/portage/env/avahi-no-ssh-services.conf"
+AVAHI_ENV = """\
+# Don't advertise SSH/SFTP over mDNS (avahi's ssh.service and sftp-ssh.service).
+INSTALL_MASK="/etc/avahi/services/ssh.service /etc/avahi/services/sftp-ssh.service"
+"""
+AVAHI_PACKAGE_ENV_PATH = "/etc/portage/package.env/avahi"
+AVAHI_PACKAGE_ENV = "net-dns/avahi avahi-no-ssh-services.conf\n"
+# nss-mdns README: put mdns_minimal before the DNS sources on the hosts: line.
+NSSWITCH_MDNS_SED = r"/^hosts:/{/mdns_minimal/! s/ \(resolve\|dns\)/ mdns_minimal [NOTFOUND=return] \1/}"
+
+PIPEWIRE_USER_UNITS = ("pipewire.socket", "pipewire-pulse.socket", "wireplumber.service")
+
+# Portage's autounmask writes its proposals into the last file of a directory, alphabetically.
+# Without these, that would be one of the Handbook-named files such as package.use/systemd-boot.
+AUTOUNMASK_COMMENT = "# --autounmask-write puts its proposals here (the last file, alphabetically).\n"
+AUTOUNMASK_FILES = tuple(
+    (f"/etc/portage/{d}/zz-autounmask", AUTOUNMASK_COMMENT, 0o644)
+    for d in ("package.use", "package.accept_keywords")
+)
+
+# HOME_MODE in login.defs is what useradd uses for new homes; login.defs ships it commented out.
+LOGIN_DEFS_HOME_MODE = (
+    "sh", "-c",
+    r"sed -i 's/^#\?HOME_MODE\b.*/HOME_MODE\t0700/' /etc/login.defs && "
+    r"{ grep -q '^HOME_MODE' /etc/login.defs || printf 'HOME_MODE\t0700\n' >> /etc/login.defs; }",
+)
+
+# The ufw command can't run in a chroot: as root it probes netfilter by creating test chains
+# in the running kernel, which there is the live system's (and fails there). So the rules go
+# into ufw's rules files as `ufw allow PORT/PROTO` writes them, after its "### RULES ###"
+# marker, and `ufw enable` is ENABLED=yes in ufw.conf. ufw.service loads them at boot, and the
+# ufw command and KDE's firewall settings show and change them as their own.
+UFW_ENABLE = ("sed", "-i", "s/^ENABLED=.*/ENABLED=yes/", "/etc/ufw/ufw.conf")
+
+
+def ufw_allow(rule: str) -> tuple[str, ...]:
+    """What `ufw allow PORT/PROTO` adds to /etc/ufw/user.rules and user6.rules."""
+    port, proto = rule.split("/")
+    script = []
+    for name, chain, net in (("user.rules", "ufw-user-input", "0.0.0.0/0"),
+                             ("user6.rules", "ufw6-user-input", "::/0")):
+        tuple_ = f"### tuple ### allow {proto} {port} {net} any {net} in"
+        line = f"-A {chain} -p {proto} --dport {port} -j ACCEPT"
+        path = f"/etc/ufw/{name}"
+        sed = f"s|^### RULES ###$|&\\n\\n{tuple_}\\n{line}|"
+        # The second grep fails the step if the marker wasn't there (another ufw file format).
+        has = f"grep -qxF '{tuple_}' {path}"
+        script.append(f"{has} || {{ sed -i '{sed}' {path} && {has}; }}")
+    return ("sh", "-c", " && ".join(f"{{ {c}; }}" for c in script))
+
+FLATHUB = ("flatpak", "remote-add", "--if-not-exists", "flathub",
+           "https://dl.flathub.org/repo/flathub.flatpakrepo")
+
+GURU_REPOS_CONF_PATH = "/etc/portage/repos.conf/guru.conf"
+GURU_REPOS_CONF = """\
+# GURU: user-contributed ebuilds, reviewed less than ::gentoo, and never on the binhost (its
+# packages always compile). Enabled, but nothing is installed from it.
+[guru]
+location = /var/db/repos/guru
+sync-type = git
+sync-uri = https://github.com/gentoo-mirror/guru.git
+auto-sync = yes
+"""
+
+# Prebuilt on the binhost (checked against its Packages index, 2026-12-02).
+CLI_TOOLS = ("dev-vcs/git", "sys-apps/ripgrep", "net-misc/wget", "app-arch/unzip", "app-arch/zip",
+             "net-misc/rsync", "sys-apps/pciutils", "sys-apps/usbutils", "sys-apps/smartmontools")
+
+SSHD_DROPIN_PATH = "/etc/ssh/sshd_config.d/10-local.conf"
+
+
+def sshd_dropin(keys_only: bool) -> str:
+    """sshd settings ahead of Gentoo's own drop-ins (the first value sshd reads wins)."""
+    lines = ["# The root account is locked; log in as your user and use sudo.", "PermitRootLogin no"]
+    if keys_only:
+        lines += ["# Public keys only (~/.ssh/authorized_keys).", "PasswordAuthentication no",
+                  "KbdInteractiveAuthentication no", "AuthenticationMethods publickey"]
+    else:
+        lines += ["# No keys were given at install: password logins work until you add one to",
+                  "# ~/.ssh/authorized_keys and change this to `PasswordAuthentication no`."]
+    return "\n".join(lines) + "\n"
+
+
+def setup_features(cfg: InstallConfig, hw: Hardware) -> tuple[Feature, ...]:
+    """Setup of installed software beyond the Handbook (Extras in the TUI)."""
+    s, gui = cfg.setup, cfg.desktop is not Desktop.NONE
+    out: list[Feature] = []
+
+    out.append(Feature(
+        "sound", "Sound for every user (PipeWire, rtkit)", _choose(s.sound, gui) and gui,
+        "systemd presets enable system services only, so PipeWire would never start; rtkit gives "
+        "audio real-time priority" if gui else "only with a desktop",
+        cost="rtkit is not on the binhost: a small compile (under a minute)",
+        applicable=gui, group=SETUP,
+        undo="systemctl --global disable " + " ".join(PIPEWIRE_USER_UNITS),
+        packages=("sys-auth/rtkit",), user_services=PIPEWIRE_USER_UNITS,
+    ))
+    out.append(Feature(
+        "private_home", "Private home directories (mode 700)", _choose(s.private_home, True),
+        "other accounts, including services such as cups and avahi, can't read your files "
+        "(Fedora, Ubuntu and NixOS do the same)",
+        group=SETUP,
+        undo="chmod 755 /home/USER; remove the HOME_MODE line from /etc/login.defs",
+        commands=(LOGIN_DEFS_HOME_MODE,),
+    ))
+    out.append(Feature(
+        "autounmask", "zz-autounmask files for portage's proposals", _choose(s.autounmask, True),
+        "--autounmask-write then doesn't edit the Handbook-named files in package.use",
+        group=SETUP,
+        undo="delete /etc/portage/package.use/zz-autounmask and package.accept_keywords/zz-autounmask",
+        files=AUTOUNMASK_FILES,
+    ))
+    out.append(Feature(
+        "portage_tools", "Portage tools: eix, portage-utils", _choose(s.portage_tools, True),
+        "fast package search (eix) and queries (qlist, qdepends, ...); gentoolkit is always installed",
+        group=SETUP,
+        undo="emerge --deselect app-portage/eix app-portage/portage-utils && emerge --depclean",
+        packages=("app-portage/eix", "app-portage/portage-utils"),
+        commands=(("eix-update", "--quiet"),),
+    ))
+    out.append(Feature(
+        "flathub", "Flathub for Flatpak apps", _choose(s.flathub, gui) and gui,
+        "flatpak is installed with the desktop, but has no app source without it" if gui
+        else "only with a desktop",
+        applicable=gui, group=SETUP,
+        undo="flatpak remote-delete flathub",
+        commands=(FLATHUB,),
+    ))
+    out.append(Feature(
+        "firewall", "Firewall (ufw): incoming connections blocked", _choose(s.firewall, gui),
+        "blocks incoming connections, except those the options here open; KDE's firewall settings "
+        "use ufw" if gui else "blocks incoming connections, except those the options here open",
+        group=SETUP,
+        undo="systemctl disable ufw, and set ENABLED=no in /etc/ufw/ufw.conf",
+        packages=("net-firewall/ufw",), services=("ufw",),
+        # Enabled by setup_commands, after the rules are added.
+    ))
+    out.append(Feature(
+        "qtwebengine_bindist", "Prebuilt QtWebEngine (USE=bindist)",
+        _choose(s.qtwebengine_bindist, gui) and gui,
+        "apps that embed a browser engine (calibre, ...) use the binhost's package instead of a "
+        "1-2 hour compile on every Qt update; it can't play H.264/AAC" if gui else "only with a desktop",
+        applicable=gui, group=SETUP,
+        undo="delete /etc/portage/package.use/qtwebengine_bindist",
+        package_use=("dev-qt/qtwebengine bindist",),
+    ))
+    vaapi_gpu = bool(hw.gpu_vendors() & {"amd", "nvidia"})
+    out.append(Feature(
+        "mesa_vaapi", "Hardware video decoding in Mesa (VA-API)", _choose(s.mesa_vaapi, False) and gui,
+        "browsers and players decode video on the GPU instead of the CPU (AMD; NVIDIA with nouveau)"
+        if vaapi_gpu else "for AMD graphics (Intel has its own driver under Hardware)",
+        cost="requires compiling: Mesa compiles locally now and on every Mesa update (minutes)",
+        applicable=gui and vaapi_gpu, group=SETUP,
+        undo="delete /etc/portage/package.use/mesa_vaapi, then emerge -uDN @world",
+        package_use=("media-libs/mesa vaapi",),
+    ))
+    out.append(Feature(
+        "fwupd", "Firmware updates (fwupd)", _choose(s.fwupd, False),
+        "updates device and system firmware from LVFS (fwupdmgr; KDE Discover and GNOME Software "
+        "show them too)",
+        cost="not on the binhost: fwupd and fwupd-efi compile locally (a few minutes)",
+        group=SETUP,
+        undo="emerge --deselect sys-apps/fwupd && emerge --depclean",
+        packages=("sys-apps/fwupd",),
+    ))
+    out.append(Feature(
+        "guru", "Enable the GURU repository", _choose(s.guru, False),
+        "user-contributed packages, enabled only: nothing is installed from it (GURU packages "
+        "always compile when you do install one)",
+        group=SETUP,
+        undo=f"delete {GURU_REPOS_CONF_PATH} and /var/db/repos/guru",
+        packages=("dev-vcs/git",),
+        files=((GURU_REPOS_CONF_PATH, GURU_REPOS_CONF, 0o644),),
+        commands=(("emaint", "sync", "--repo", "guru"),),
+    ))
+    out.append(Feature(
+        "cli_tools", "Command-line tools", _choose(s.cli_tools, False),
+        "git, ripgrep, wget, zip, unzip, rsync, lspci, lsusb, smartctl (all prebuilt)",
+        group=SETUP,
+        undo="emerge --deselect <package> && emerge --depclean",
+        packages=CLI_TOOLS,
+    ))
+    out.append(Feature(
+        "lock_boot_editor", "Lock the boot menu editor", _choose(s.lock_boot_editor, False),
+        "stops anyone at the keyboard from adding kernel parameters at boot (`e` in the menu); "
+        "left on, it helps with recovery (emergency.target, nomodeset)",
+        group=SETUP,
+        undo="delete the `editor no` line in /efi/loader/loader.conf",
+    ))
+    keys = bool(cfg.user.ssh_keys)
+    out.append(Feature(
+        "ssh", "SSH server (OpenSSH)", _choose(s.ssh, False),
+        ("log in from other machines with the public keys under SSH; no passwords, no root login"
+         if keys else "log in from other machines; add a public key under SSH to turn off password logins"),
+        group=SETUP,
+        undo=f"systemctl disable sshd; delete {SSHD_DROPIN_PATH}",
+        packages=("net-misc/openssh",), services=("sshd",),
+        files=((SSHD_DROPIN_PATH, sshd_dropin(keys), 0o644),),
+        firewall=("22/tcp",),
+    ))
+    return tuple(out)
+
+
 def resolve(cfg: InstallConfig, hw: Hardware, binhost: str) -> Resolved:
     t = cfg.tuning
     host_flags = cpu_flags_for(hw)
@@ -375,7 +655,7 @@ def resolve(cfg: InstallConfig, hw: Hardware, binhost: str) -> Resolved:
         video_cards = tuple(t.video_cards.split())
 
     jobs = t.jobs or default_jobs(hw)
-    feats = features(cfg, hw)
+    feats = features(cfg, hw) + setup_features(cfg, hw)
     nvidia_driver = any(f.key == "nvidia" and f.enabled for f in feats)
     return Resolved(
         binhost=binhost,
@@ -410,9 +690,12 @@ def describe(r: Resolved, hw: Hardware) -> str:
     lines.append(f"  VIDEO_CARDS    profile default{' + ' + ' '.join(r.video_cards) if r.video_cards else ''}"
                  + ("   (mesa compiles locally)" if r.video_cards else ""))
     lines.append(f"  L10N           {' '.join(r.l10n) or '(none: English)'}")
-    lines += ["", "Hardware support"]
-    for f in r.features:
-        mark = "x" if f.enabled else " "
-        cost = f"  [{f.cost}]" if f.cost and f.enabled else ""
-        lines.append(f"  [{mark}] {f.label} — {f.reason}{cost}")
+    for title, group in (("Hardware support", HARDWARE), ("Extras", SETUP)):
+        lines += ["", title]
+        for f in r.features:
+            if f.group != group:
+                continue
+            mark = "x" if f.enabled else " "
+            cost = f"  [{f.cost}]" if f.cost and f.enabled else ""
+            lines.append(f"  [{mark}] {f.label} — {f.reason}{cost}")
     return "\n".join(lines)

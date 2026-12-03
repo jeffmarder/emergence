@@ -149,6 +149,63 @@ async def test_full_walkthrough_demo():
     assert app.secrets == C.Secrets(luks_passphrase="correct horse", user_password="pw")
 
 
+async def test_extras_network_ssh_and_languages():
+    app = EmergenceApp(demo=True)
+    async with app.run_test(size=(128, 40)) as pilot:
+        # Extras: desktop defaults are pre-checked; turn Flathub off and GURU on
+        await open_section(pilot, "extras")
+        extras = app.screen.query_one("#extras", ChoiceList)
+        assert extras.value("flathub") and extras.value("firewall") and not extras.value("guru")
+        await toggle(pilot, "#extras", "flathub")
+        await toggle(pilot, "#extras", "guru")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.screen.editor is None
+        assert (app.cfg.setup.flathub, app.cfg.setup.guru) == (C.Toggle.NO, C.Toggle.YES)
+
+        # Network: a gateway outside the subnet is refused, then a valid static address saves
+        await open_section(pilot, "network")
+        await toggle(pilot, "#mode", "static")
+        app.screen.query_one("#address", Input).value = "192.168.1.20/24"
+        app.screen.query_one("#gateway", Input).value = "10.0.0.1"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert "Gateway" in errors(app)
+        app.screen.query_one("#gateway", Input).value = "192.168.1.1"
+        app.screen.query_one("#dns", Input).value = "192.168.1.1, 9.9.9.9"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.screen.editor is None
+        assert app.cfg.network == C.NetworkConfig("192.168.1.20/24", "192.168.1.1", ["192.168.1.1", "9.9.9.9"])
+
+        # SSH: a private key pasted by mistake is refused
+        await open_section(pilot, "ssh")
+        await toggle(pilot, "#ssh", "yes")
+        app.screen.query_one("#sshkey", Input).value = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert "Ssh keys" in errors(app)
+        app.screen.query_one("#sshkey", Input).value = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE me@laptop"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.cfg.setup.ssh is C.Toggle.YES
+        assert app.cfg.user.ssh_keys == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE me@laptop"]
+
+        # Language: extra locales next to the main one
+        await open_section(pilot, "language")
+        app.screen.query_one("#extra-locales", Input).value = "de_DE.UTF-8 en_US.UTF-8"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.cfg.system.extra_locales == ["de_DE.UTF-8"]  # the main locale isn't repeated
+
+        # Back to DHCP clears the static settings
+        await open_section(pilot, "network")
+        await toggle(pilot, "#mode", "dhcp")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.cfg.network == C.NetworkConfig()
+
+
 async def test_escape_restores_config_after_failed_save():
     app = EmergenceApp(demo=True)
     async with app.run_test(size=(128, 40)) as pilot:
@@ -275,3 +332,36 @@ async def test_changing_the_keymap_asks_for_secrets_again(monkeypatch):
         assert app.secrets == C.Secrets()
         prompt = str(menu.get_option("encryption").prompt)
         assert "retype: keyboard changed" in prompt
+
+
+async def test_failed_install_can_be_retried(monkeypatch):
+    """After a failure, R runs the install again (resuming from the failed step on the live ISO)."""
+    from emergence.executor import Executor, InstallError
+
+    calls = []
+
+    def run(self, *, resume=False):
+        calls.append(resume)
+        if len(calls) == 1:
+            self.listener(Event_("step", "Install kernel", 13, 17))
+            raise InstallError("command failed with exit code 1: emerge ...")
+        self.listener(Event_("done", "Installation complete.", 17, 17))
+
+    from emergence.executor import Event as Event_
+
+    monkeypatch.setattr(Executor, "run", run)
+    app = EmergenceApp(demo=True)
+    async with app.run_test(size=(128, 40)) as pilot:
+        app.cfg.disk.device = "/dev/nvme0n1"
+        app.cfg.user.username = "alice"
+        await app.push_screen(InstallScreen())
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        screen = app.screen
+        assert screen.failed and "R retries" in str(screen.query_one("#status", Static).render())
+        assert "s shell" not in str(screen.query_one("#keys", Static).render())  # no shell in demo
+        await pilot.press("r")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert screen.done and not screen.failed
+        assert calls == [False, False]  # the demo's dry run keeps no journal: it starts over

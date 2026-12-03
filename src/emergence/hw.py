@@ -84,6 +84,7 @@ class Hardware:
     has_battery: bool = False
     has_bluetooth: bool = False
     has_wifi: bool = False
+    has_fingerprint: bool = False
     notes: tuple[str, ...] = field(default=(), compare=False)
 
     @property
@@ -118,6 +119,8 @@ class Hardware:
             bits.append("Wi-Fi")
         if self.has_bluetooth:
             bits.append("Bluetooth")
+        if self.has_fingerprint:
+            bits.append("fingerprint reader")
         return " · ".join(bits)
 
 
@@ -274,6 +277,31 @@ def detect_wifi(root: Path) -> bool:
     return any((d / "wireless").exists() or (d / "phy80211").exists() for d in net.iterdir())
 
 
+# USB vendors whose devices on PCs are fingerprint readers (the vendors libfprint supports).
+# Elan also makes touchscreens, so only its fingerprint product range (0x0c..) counts.
+FINGERPRINT_USB_VENDORS = {
+    "27c6",  # Goodix
+    "06cb",  # Synaptics
+    "138a",  # Validity
+    "147e",  # UPEK
+    "08ff",  # AuthenTec
+    "1c7a",  # LighTuning / Egis
+    "2808",  # FocalTech
+    "10a5",  # FPC
+}
+
+
+def detect_fingerprint(root: Path) -> bool:
+    usb = root / "sys/bus/usb/devices"
+    if not usb.is_dir():
+        return False
+    for d in usb.iterdir():
+        vendor, product = _read(d / "idVendor").lower(), _read(d / "idProduct").lower()
+        if vendor in FINGERPRINT_USB_VENDORS or (vendor == "04f3" and product.startswith("0c")):
+            return True
+    return False
+
+
 def detect_hardware(root: Path = Path("/")) -> Hardware:
     vendor, model, flags = parse_cpuinfo(_read(root / "proc/cpuinfo"))
     try:
@@ -293,6 +321,7 @@ def detect_hardware(root: Path = Path("/")) -> Hardware:
         has_battery=detect_battery(root),
         has_bluetooth=bt.is_dir() and any(bt.iterdir()),
         has_wifi=detect_wifi(root),
+        has_fingerprint=detect_fingerprint(root),
     )
 
 

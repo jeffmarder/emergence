@@ -16,6 +16,7 @@ case $(tty) in
 		emergence
 		echo
 		echo "Run 'emergence' to start the installer again."
+		echo "To fix an installed system: 'emergence rescue' unlocks it, mounts it and gives you a shell in it."
 		echo "No network? Wired connections are automatic; for Wi-Fi run 'nmtui'."
 	fi
 	;;

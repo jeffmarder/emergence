@@ -6,6 +6,7 @@
     emergence hardware [CONFIG.toml]  show detected hardware and the build settings it leads to
     emergence plan CONFIG.toml        print the install plan for a config
     emergence install CONFIG.toml     unattended install (needs --yes)
+    emergence rescue [DISK]           unlock and mount an installed system, and chroot into it
 """
 
 from __future__ import annotations
@@ -114,6 +115,12 @@ def cmd_install(args) -> int:
     return 0
 
 
+def cmd_rescue(args) -> int:
+    from . import rescue
+
+    return rescue.main(args.device)
+
+
 def cmd_tui(args) -> int:
     from .tui.app import EmergenceApp, quiet_kernel_console  # lazily: only the TUI needs textual
 
@@ -146,6 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--not-live", action="store_true",
                    help="allow running outside the emergence live ISO (at your own risk)")
     p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("rescue", help="unlock and mount an installed system, and chroot into it")
+    p.add_argument("device", nargs="?", help="the disk (or root partition) to open, if there are several")
+    p.set_defaults(fn=cmd_rescue)
     args = ap.parse_args(argv)
     try:
         return args.fn(args) if args.cmd else cmd_tui(args)

@@ -13,11 +13,12 @@ run in QEMU. See "Not yet verified" at the end.
 | `src/emergence/layout.py` | Btrfs subvolumes, fstab, mount options |
 | `src/emergence/packages.py` | Profiles, package sets, binhost, the (tiny) package.use |
 | `src/emergence/stage3.py` | Stage3 download + GPG/BLAKE2B/SHA512 verification |
-| `src/emergence/hw.py` | Disk listing; hardware detection (CPU, RAM, GPUs, VM, laptop, Bluetooth, Wi-Fi) |
-| `src/emergence/tuning.py` | Hardware + desktop → make.conf, CPU_FLAGS_X86, L10N, VIDEO_CARDS, hardware packages/services |
+| `src/emergence/hw.py` | Disk listing; hardware detection (CPU, RAM, GPUs, VM, laptop, Bluetooth, Wi-Fi, fingerprint reader) |
+| `src/emergence/tuning.py` | Hardware + desktop → make.conf, CPU_FLAGS_X86, L10N, VIDEO_CARDS; the `Feature`s: hardware support and Extras (setup of installed software), each with its reason, cost and undo |
+| `src/emergence/rescue.py` | `emergence rescue`: unlock, mount and chroot into an installed system from the live ISO |
 | `src/emergence/monitor.py` | Install activity: emerge progress from its output, CPU/network/disk/busy processes from /proc, build-log tailing |
 | `src/emergence/tui/` | Textual TUI: settings menu and editors, review, install (`emergence --demo` runs it safely with a dry-run executor) |
-| `src/emergence/target/` | Configuration files written into the new system (no scripts or units: see "Vanilla Gentoo") |
+| `src/emergence/target/` | Configuration files written into the new system (no code of our own: see "Vanilla Gentoo"), and `~/gentoo-next-steps.md` |
 | `iso/` | Live ISO build (podman), live overlay, live package list |
 | `vm/` | `emvm` test-VM tool (live/boot/auto/test/snapshots), boot check, checks run inside the installed system (`vm/checks/`), answer files |
 
@@ -26,6 +27,10 @@ run in QEMU. See "Not yet verified" at the end.
 - Guided TUI install of Gentoo with good defaults and best practices, and a small set of meaningful choices.
 - Reliable: no runtime tool installation, no foreign live ISO, no version mismatches.
 - Fast: no compiling by default (official Gentoo binhost and `gentoo-kernel-bin`), with USE flags close to profile defaults.
+  emergence is an easy installer, not a Gentoo customizer: prebuilt packages are the quickest way to a
+  working system. Compiling is acceptable only for something that must be installed and has no prebuilt
+  alternative; an option that compiles is off by default and says so. Customizing (`~amd64`, a
+  source-built kernel, more compiled features) is for the user after first boot, not for the installer.
 - Btrfs with snapper snapshots of `/home` for everyday file recovery, and manual checkpoints of `/`
   (no bootable snapshots or rollback; see "Snapshots and recovery").
 - Full-disk encryption (LUKS2, argon2id).
@@ -222,12 +227,30 @@ bare metal; a real kernel update (only an older kernel was added); a real older 
 
 ## Vanilla Gentoo
 
-The installed system is plain Gentoo set up the way the Handbook describes: only packages from
-the Gentoo repository and configuration files. The installer leaves nothing of its own behind:
-no scripts in `/usr/local`, no systemd units, no kernel-install plugins, no branding in config
-files. `tests/test_plan.py::test_installed_system_is_vanilla` enforces this. Config files use the
+The installed system is plain Gentoo set up the way the Handbook describes: only official packages
+from the Gentoo repository, not a derivative distribution with packages or tools of its own. The
+installer sets up what it installs the way a careful admin would (a firewall's default policy, a
+Flatpak remote, a timer that runs a package's own command), but leaves no code of its own behind:
+no scripts or wrappers, nothing in `/usr/local`, no kernel-install plugins, no branding in config
+files. A systemd unit is fine when it only runs a program from an installed package.
+`tests/test_plan.py::test_installed_system_is_vanilla` enforces this. Config files use the
 Handbook's names where it names them (`package.use/00cpu-flags`, `00video_cards`, `systemd-boot`,
 `installkernel`, `package.license/<name>`).
+
+What the installer sets up is never hidden. Each change beyond the Handbook appears in the review
+screen with its reason, and the user can turn it off there. Each one can also be undone later
+with ordinary tools: removing a package, disabling a unit, deleting or editing a config file. The
+docs say how. A change the user couldn't undo without knowing installer internals is the wrong
+design.
+
+In code, each such change is a `Feature` (`tuning.py`) with a `reason`, a `cost` (set only when it
+compiles) and an `undo` line. Hardware support is under Hardware in the TUI (`[tuning]` in an
+answers file); the setup of installed software is under Extras (`[setup]`): sound for every user,
+private homes, zz-autounmask files, portage tools, Flathub, the ufw firewall and the prebuilt
+QtWebEngine are on by default (the desktop ones only with a desktop); Mesa VA-API, fwupd, GURU,
+command-line tools, a locked boot menu editor and the SSH server are off. The installed system
+gets `~/gentoo-next-steps.md`, listing what was set up and each undo line. It is the one file
+that names the installer: saying what it did is its point.
 
 **Handbook audit (2026-11-30).** wiki.gentoo.org was down, so this used Wayback Machine copies of
 the AMD64 Handbook (saved 2026-11-03 to 11-28) and the wiki pages Gentoo Binary Host Quickstart,
@@ -282,6 +305,10 @@ Deliberate deviations:
   covers both as options). The files are written directly instead of with `systemd-firstboot`, with
   the same result.
 - `emerge-webrsync` only (no `emerge --sync`), and news items are left for the user to read.
+- **User services:** `systemctl preset-all` only applies presets to system units, so PipeWire's
+  user units (`pipewire.socket`, `pipewire-pulse.socket`, `wireplumber.service`) were never enabled
+  and desktops had no sound. With a desktop they are enabled for all users
+  (`systemctl --global enable`), the Sound Extra.
 
 Not adopted yet: `sys-fs/btrfsmaintenance` for scheduled scrub/balance (suggested on the Btrfs wiki).
 It is in the Gentoo repository but not on the binhost, and its install layout could not be checked

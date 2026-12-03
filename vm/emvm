@@ -8,7 +8,8 @@
 #   vm/emvm check ANSWERS [CHECK]  boot check only, on the existing test disk (pass/fail)
 #                             The boot check logs in and runs vm/checks/CHECK as root (default
 #                             snapshots.sh: snapshots, file recovery, permissions; kernels.sh:
-#                             older kernels and depclean). Both change the system.
+#                             older kernels and depclean; both change the system. setup.sh:
+#                             the Extras, printing, SSH and static address; read-only).
 #   vm/emvm reset             delete the test disk and UEFI variables
 #   vm/emvm snap save|load|list|rm [NAME]   snapshots of the (powered-off) test VM
 #
@@ -31,6 +32,22 @@ repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 state=${EMVM_DIR:-$repo/work/vm}
 disk=$state/disk.qcow2
 vars=$state/OVMF_VARS.fd
+# UEFI firmware (raw images): the first pair that exists, as packaged by Arch (edk2/x64) or
+# Gentoo (edk2/OvmfX64, edk2-ovmf), unless OVMF_CODE/OVMF_VARS are set.
+ovmf_pairs=(
+	"/usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd"
+	"/usr/share/edk2/OvmfX64/OVMF_CODE.fd /usr/share/edk2/OvmfX64/OVMF_VARS.fd"
+	"/usr/share/edk2-ovmf/OVMF_CODE.fd /usr/share/edk2-ovmf/OVMF_VARS.fd"
+)
+if [[ -z ${OVMF_CODE:-} ]]; then
+	for pair in "${ovmf_pairs[@]}"; do
+		read -r code vars_template <<<"$pair"
+		if [[ -f $code && -f $vars_template ]]; then
+			OVMF_CODE=$code OVMF_VARS=${OVMF_VARS:-$vars_template}
+			break
+		fi
+	done
+fi
 OVMF_CODE=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}
 OVMF_VARS=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
 # Size the VM from the host: 3/4 of the threads (at least 2) and half the RAM, but no more RAM
@@ -74,6 +91,9 @@ done
 need_kvm() {
 	[[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is not accessible (is KVM enabled? are you in the kvm group?)"
 	[[ -f $OVMF_CODE ]] || die "UEFI firmware not found at $OVMF_CODE (install edk2-ovmf or set OVMF_CODE)"
+	# Source (dev mode), answers and checks are shared with the VM over 9p.
+	qemu-system-x86_64 -device help 2>/dev/null | grep -q virtio-9p-pci ||
+		die "this QEMU has no 9p (virtfs) support, which emvm needs to share files with the VM (Gentoo: USE=virtfs for app-emulation/qemu)"
 }
 
 find_iso() {

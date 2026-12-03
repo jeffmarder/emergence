@@ -8,6 +8,7 @@ table, which is only honoured when explicitly allowed.
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import re
 import tomllib
 import typing
@@ -43,6 +44,8 @@ class SystemConfig:
     locale: str = "en_US.UTF-8"
     keymap: str = "us"  # console keymap
     xkb_layout: str = "us"  # graphical keyboard layout
+    # More locales to generate besides `locale` (locale.gen only: L10N follows `locale`).
+    extra_locales: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -52,6 +55,9 @@ class UserConfig:
     # Optional crypt(3) hash (e.g. from `openssl passwd -6`), for unattended installs.
     # If empty, the plaintext password must be supplied as a secret at install time.
     password_hash: str = ""
+    # Public keys for ~/.ssh/authorized_keys (used when setup.ssh is on). With keys, SSH logins
+    # need one of them; without, the password works over SSH too.
+    ssh_keys: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -88,6 +94,36 @@ class TuningConfig:
     printing: Toggle = Toggle.AUTO  # CUPS
     vm_guest: Toggle = Toggle.AUTO  # guest agents when running in a VM
     firmware: Toggle = Toggle.AUTO  # linux-firmware, sof-firmware, CPU microcode (not needed in a VM)
+    fingerprint: Toggle = Toggle.AUTO  # fprintd, when a fingerprint reader is detected (off by default)
+
+
+@dataclass
+class SetupConfig:
+    """Setup of installed software beyond the Handbook (see tuning.setup_features). "auto" is the
+    default for the chosen desktop; each one can be turned off, and undone later."""
+
+    sound: Toggle = Toggle.AUTO  # PipeWire user services for every user, rtkit (desktops)
+    private_home: Toggle = Toggle.AUTO  # home directories readable only by their owner
+    autounmask: Toggle = Toggle.AUTO  # zz-autounmask files for portage's proposals
+    portage_tools: Toggle = Toggle.AUTO  # eix, portage-utils
+    flathub: Toggle = Toggle.AUTO  # the Flathub remote for flatpak (desktops)
+    firewall: Toggle = Toggle.AUTO  # ufw, incoming connections denied (desktops)
+    qtwebengine_bindist: Toggle = Toggle.AUTO  # use the prebuilt QtWebEngine (desktops)
+    mesa_vaapi: Toggle = Toggle.AUTO  # hardware video decoding in Mesa (off: Mesa then compiles)
+    fwupd: Toggle = Toggle.AUTO  # firmware updates (off: compiles)
+    guru: Toggle = Toggle.AUTO  # enable the GURU repository (off)
+    cli_tools: Toggle = Toggle.AUTO  # git, ripgrep, rsync, ... (off)
+    lock_boot_editor: Toggle = Toggle.AUTO  # systemd-boot `editor no` (off)
+    ssh: Toggle = Toggle.AUTO  # OpenSSH server (off)
+
+
+@dataclass
+class NetworkConfig:
+    """Wired network. An empty address means DHCP (the default)."""
+
+    address: str = ""  # static IPv4 address with prefix, e.g. "192.168.1.20/24"
+    gateway: str = ""
+    dns: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -104,6 +140,8 @@ class InstallConfig:
     desktop: Desktop = Desktop.KDE
     portage: PortageConfig = field(default_factory=PortageConfig)
     tuning: TuningConfig = field(default_factory=TuningConfig)
+    setup: SetupConfig = field(default_factory=SetupConfig)
+    network: NetworkConfig = field(default_factory=NetworkConfig)
     boot: BootConfig = field(default_factory=BootConfig)
 
 
@@ -237,6 +275,8 @@ ATOM_RE = re.compile(r"^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_.-]+(:[A-Za-z0-9+_.-]+)?$")
 DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9/_.-]+$")
 MARCH_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 USE_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_@.+-]*$")
+SSH_KEY_RE = re.compile(
+    r"^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-[a-z0-9.@-]+) [A-Za-z0-9+/=]+( [^\n]*)?$")
 RESERVED_USERS = {"root", "portage", "nobody", "daemon", "bin", "sys", "adm", "wheel"}
 
 
@@ -259,6 +299,9 @@ def validate(
     if not 0 <= d.swapfile_gib <= 256:
         errs.append("disk.swapfile_gib: must be between 0 and 256")
 
+    for loc in s.extra_locales:
+        if not LOCALE_RE.match(loc):
+            errs.append(f"system.extra_locales: {loc!r} is not a valid locale (e.g. de_DE.UTF-8)")
     if not HOSTNAME_RE.match(s.hostname):
         errs.append(f"system.hostname: {s.hostname!r} is not a valid hostname")
     if not TIMEZONE_RE.match(s.timezone) or ".." in s.timezone:
@@ -280,6 +323,9 @@ def validate(
         errs.append("user.full_name: must not contain ':', ',' or newlines")
     if u.password_hash and not u.password_hash.startswith("$"):
         errs.append("user.password_hash: must be a crypt(3) hash such as $6$... or $y$...")
+    for key in u.ssh_keys:
+        if not SSH_KEY_RE.match(key.strip()):
+            errs.append(f"user.ssh_keys: {key[:24]!r}... is not an OpenSSH public key line")
 
     if not p.mirror.startswith("https://"):
         errs.append("portage.mirror: must be an https:// URL")
@@ -297,6 +343,8 @@ def validate(
         if value != "auto" and not all(USE_VALUE_RE.match(v) for v in value.split()):
             errs.append(f"tuning.{name}: {value!r} must be 'auto' or space-separated values")
 
+    errs += _network_errors(cfg.network)
+
     if not 0 <= b.timeout <= 60:
         errs.append("boot.timeout: must be between 0 and 60")
     if "\n" in b.extra_cmdline:
@@ -310,4 +358,30 @@ def validate(
                 errs.append("secrets: the encryption passphrase must be at least 8 characters")
         if not u.password_hash and not secrets.user_password:
             errs.append("secrets: a user password is required")
+    return errs
+
+
+def _network_errors(n: NetworkConfig) -> list[str]:
+    if not n.address:
+        if n.gateway or n.dns:
+            return ["network.address: a gateway or DNS servers need a static address"]
+        return []
+    errs = []
+    try:
+        iface = ipaddress.IPv4Interface(n.address)
+        if "/" not in n.address:
+            errs.append("network.address: add the prefix length, e.g. 192.168.1.20/24")
+    except ValueError:
+        return [f"network.address: {n.address!r} is not an IPv4 address with prefix (192.168.1.20/24)"]
+    if n.gateway:
+        try:
+            if ipaddress.IPv4Address(n.gateway) not in iface.network:
+                errs.append(f"network.gateway: {n.gateway} is not in {iface.network}")
+        except ValueError:
+            errs.append(f"network.gateway: {n.gateway!r} is not an IPv4 address")
+    for d in n.dns:
+        try:
+            ipaddress.ip_address(d)
+        except ValueError:
+            errs.append(f"network.dns: {d!r} is not an IP address")
     return errs

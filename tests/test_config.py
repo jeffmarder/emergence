@@ -111,3 +111,41 @@ def test_timezone_checked_against_zoneinfo(tmp_path):
 def test_vm_answer_files_are_valid(name):
     cfg, secrets = C.load(ANSWERS / name, allow_secrets=True)
     assert C.validate(cfg, secrets) == []
+
+
+def test_network_validation():
+    cfg = valid_cfg()
+    cfg.network.address = "192.168.1.20/24"
+    cfg.network.gateway = "192.168.1.1"
+    cfg.network.dns = ["192.168.1.1", "2620:fe::fe"]
+    assert C.validate(cfg) == []
+    for addr, gw, dns, msg in [
+        ("192.168.1.20", "", [], "prefix"),
+        ("not-an-ip/24", "", [], "not an IPv4"),
+        ("192.168.1.20/24", "10.0.0.1", [], "is not in"),
+        ("192.168.1.20/24", "", ["x"], "not an IP"),
+        ("", "192.168.1.1", [], "need a static address"),
+    ]:
+        cfg.network.address, cfg.network.gateway, cfg.network.dns = addr, gw, dns
+        assert any(msg in e for e in C.validate(cfg)), (addr, gw, dns)
+
+
+def test_ssh_keys_and_extra_locales_validation():
+    cfg = valid_cfg()
+    cfg.user.ssh_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE alice@x", "sk-ssh-ed25519@openssh.com AAAA= y"]
+    cfg.system.extra_locales = ["de_DE.UTF-8"]
+    assert C.validate(cfg) == []
+    cfg.user.ssh_keys = ["-----BEGIN OPENSSH PRIVATE KEY-----"]
+    cfg.system.extra_locales = ["de DE"]
+    errs = C.validate(cfg)
+    assert any(e.startswith("user.ssh_keys") for e in errs) and any(e.startswith("system.extra_locales") for e in errs)
+
+
+def test_setup_and_network_tables_roundtrip():
+    cfg = valid_cfg()
+    cfg.setup.ssh = C.Toggle.YES
+    cfg.setup.flathub = C.Toggle.NO
+    cfg.network.address = "10.0.0.5/8"
+    cfg.network.dns = ["10.0.0.1"]
+    back, _ = C.loads(C.dumps(cfg))
+    assert back == cfg

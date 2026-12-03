@@ -18,6 +18,7 @@ from . import tuning as TU
 from .config import Desktop, InstallConfig, Secrets
 from .hw import Hardware, partition_path
 from .target import files as F
+from .target import nextsteps as NS
 
 # --------------------------------------------------------------------------- actions
 
@@ -116,6 +117,11 @@ def plan_secrets(cfg: InstallConfig, secrets: Secrets) -> dict[str, str]:
     if secrets.user_password:
         out["user_chpasswd"] = f"{cfg.user.username}:{secrets.user_password}\n"
     return out
+
+
+def locale_gen(locale: str, extra: list[str] = ()) -> str:
+    lines = [locale_gen_line(x) for x in dict.fromkeys([locale, *extra])]
+    return "\n".join([*lines, "C.UTF-8 UTF-8"]) + "\n"
 
 
 def locale_gen_line(locale: str) -> str:
@@ -337,6 +343,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         *(WriteFile(t(path), content) for path, content in tun.package_use_files(encrypt=encrypt).items()),
         *(WriteFile(t(path), content) for path, content in P.desktop_package_use_files(desktop).items()),
         *(WriteFile(t(path), content) for path, content in tun.package_license_files().items()),
+        *(WriteFile(t(path), content, mode=mode) for path, content, mode in tun.portage_files()),
         chroot("emerge-webrsync", "--quiet"),
         # getuto has a race: its subkey fallback pipes `echo` into gpg under pipefail + set -e,
         # so it dies with SIGPIPE (exit 141) when gpg exits before echo writes. A rerun skips
@@ -348,7 +355,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
 
     s = cfg.system
     sysconf: list[Action] = [
-        WriteFile(t("/etc/locale.gen"), f"{locale_gen_line(s.locale)}\nC.UTF-8 UTF-8\n"),
+        WriteFile(t("/etc/locale.gen"), locale_gen(s.locale, s.extra_locales)),
         chroot("locale-gen"),
         WriteFile(t("/etc/locale.conf"), f"LANG={s.locale}\n"),
         WriteFile(t("/etc/vconsole.conf"), f"KEYMAP={s.keymap}\n"),
@@ -387,7 +394,8 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
     steps.append(Step("bootloader", "Install systemd-boot", [
         # Needs systemd built with USE=boot, which the base system update provides.
         chroot("bootctl", "install", f"--esp-path={L.ESP_MOUNT}"),
-        WriteFile(t(f"{L.ESP_MOUNT}/loader/loader.conf"), F.loader_conf(cfg.boot.timeout)),
+        WriteFile(t(f"{L.ESP_MOUNT}/loader/loader.conf"),
+                  F.loader_conf(cfg.boot.timeout, lock_editor=tun.is_on("lock_boot_editor"))),
     ]))
 
     pkgs = P.world_packages(desktop, encrypt=encrypt, hw=hw, hardware_pkgs=tun.packages(),
@@ -400,9 +408,18 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         chroot("emerge", "--depclean", env=tuple(P.EMERGE_ENV.items())),
     ]))
 
+    setup: list[Action] = [WriteFile(t(path), content, mode=mode)
+                           for path, content, mode in tun.setup_files()]
+    setup += [chroot(*cmd) for cmd in tun.setup_commands()]
+    if cfg.network.address:
+        setup.append(WriteFile(t(F.NM_STATIC_PATH), F.nm_static_connection(cfg.network), mode=0o600))
+    if setup:
+        steps.append(Step("setup", "Set up the installed software (Extras)", setup))
+
     u = cfg.user
+    groups = ",".join(dict.fromkeys(["users", "wheel", "audio", "video", *tun.groups()]))
     user_actions: list[Action] = [
-        chroot("useradd", "--create-home", "--groups", "users,wheel,audio,video", "--shell", "/bin/bash",
+        chroot("useradd", "--create-home", "--groups", groups, "--shell", "/bin/bash",
                *(("--comment", u.full_name) if u.full_name else ()), u.username),
     ]
     if u.password_hash:
@@ -415,6 +432,20 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
     ]
     if desktop is not Desktop.NONE:  # polkit comes with the desktops
         user_actions.append(WriteFile(t(F.POLKIT_ADMIN_RULE_PATH), F.POLKIT_ADMIN_RULE))
+    # What was set up and how to undo it, plus first steps (owned by the user).
+    home = f"/home/{u.username}"
+    user_actions += [
+        WriteFile(t(f"{home}/{NS.NAME}"), NS.next_steps(cfg, tun)),
+        chroot("chown", f"{u.username}:{u.username}", f"{home}/{NS.NAME}"),
+    ]
+    if tun.is_on("ssh") and u.ssh_keys:
+        ssh_dir = f"/home/{u.username}/.ssh"
+        user_actions += [
+            WriteFile(t(f"{ssh_dir}/authorized_keys"), "".join(k.strip() + "\n" for k in u.ssh_keys),
+                      mode=0o600),
+            chroot("chmod", "700", ssh_dir),
+            chroot("chown", "-R", f"{u.username}:{u.username}", ssh_dir),
+        ]
     steps.append(Step("users", f"Create user {u.username} (sudo via wheel), lock root", user_actions))
 
     services = ["NetworkManager", "systemd-resolved", "systemd-timesyncd", "fstrim.timer",
@@ -449,6 +480,9 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         chroot("systemctl", "disable", *NETWORKD_UNITS),
     ]
     svc_actions.append(chroot("systemctl", "enable", *services))
+    if user_units := tun.user_services():
+        # Presets only cover system units: user units are enabled for all users explicitly.
+        svc_actions.append(chroot("systemctl", "--global", "enable", *user_units))
     steps.append(Step("services", "Swap and services", svc_actions))
 
     steps.append(Step("finish", "Save the install log and unmount", [

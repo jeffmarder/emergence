@@ -132,8 +132,9 @@ equals "the admin user reads theirs" "original text" \
 refuse "but not another user's private old file" in_snapshot "$user" "$m2" read "$other/private.txt"
 refuse "nor write into the snapshot, even their own home in it" \
 	in_snapshot "$user" "$n" write "$user/Documents/new.txt"
-# Not a barrier: Gentoo's homes are 0755, so another user's world-readable files are readable in
-# the snapshot as they were live. A browser restricts itself to the caller's own home.
+# Homes are 0700 with the private_home Extra (Gentoo's default is 0755): then another user's
+# world-readable files are denied in the snapshot as they are live. A browser restricts itself to
+# the caller's own home either way.
 echo "   (info) another user's world-readable old file through the snapshot: $(
 	in_snapshot "$user" "$m2" read "$other/public.txt" 2>/dev/null || echo denied) (home mode $(stat -c %a "/home/$other"))"
 refuse "the admin user (without sudo) cannot use snapper" runuser -u "$user" -- snapper -c home list
