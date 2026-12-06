@@ -3,10 +3,15 @@
 A guided TUI installer for Gentoo Linux that aims to just work: pick a disk, a desktop and a
 few basics, review the plan, install.
 
-> **Status: unmaintained, provided as-is.** This was built as an experiment and has only been
-> tested in QEMU virtual machines. **It erases the target disk.** There is no support, and issues
-> and pull requests may not get a response. Fork it freely: the parts that still need
-> real-world testing are listed under "Not yet verified" in [DESIGN.md](DESIGN.md).
+It skips the low-level start of the Handbook (partitioning, encryption, the stage3, the boot
+loader) and leaves you with a minimal, vanilla Gentoo system with a working desktop, network
+and browser. It's not a remix: learning and customizing Gentoo from there is up to you.
+
+> **Status: experimental, provided as-is.** It is tested most thoroughly in QEMU virtual
+> machines, where it also sets up test systems for other projects of mine. It has also been
+> installed on real hardware. **It erases the target disk.** There is no support, but pull
+> requests for bug fixes and new options are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+> What still needs real-world testing is listed under "Verification" in [DESIGN.md](DESIGN.md).
 
 ![The settings menu on the live ISO's console, with the detected hardware beside it](docs/screenshots/menu.png)
 
@@ -126,6 +131,98 @@ See [DESIGN.md](DESIGN.md). In short: the TUI builds a config, `build_plan()` tu
 reviewable list of steps (pure and unit-tested), and the executor runs them with full logging
 and `--resume` support. The installer runs on its own live ISO (`iso/`), so it never installs
 tools at runtime and never runs into version mismatches with a foreign live system.
+
+## Trying it on a real machine
+
+There is no ISO to download: you build it on a Linux computer, write it to a USB stick and boot
+the test machine from that. The build runs in a container and takes everything from Gentoo's
+official stage3 and binary packages, so all your computer needs is podman and git.
+
+### What you need
+
+- **A test machine you can erase**: an x86-64 PC with UEFI firmware (anything from the last
+  decade or so). emergence erases the whole disk you install to. Use a spare machine or a spare
+  disk, and back up anything you care about first.
+- **A USB stick** of 2 GB or more. Writing the ISO erases it.
+- **A Linux computer to build on** (x86-64), with about 10 GB of free disk space and an internet
+  connection. The ISO itself is about 1.5 GB; the rest is a download cache in `work/`.
+
+### 1. Install podman and git
+
+| Distribution | Command |
+|---|---|
+| Gentoo | `sudo emerge --ask app-containers/podman dev-vcs/git` |
+| Arch | `sudo pacman -S podman git` |
+| Fedora | `sudo dnf install podman git` |
+| Debian, Ubuntu | `sudo apt install podman git uidmap` |
+
+The build runs podman as your own user (rootless). That needs a range of subordinate user and
+group IDs for your account. Fedora, Debian and Ubuntu set them up when the account is created;
+on Gentoo and Arch you may need to add them. Check:
+
+```sh
+grep "^$USER:" /etc/subuid /etc/subgid
+```
+
+If either file has no line for you, add one and let podman pick it up:
+
+```sh
+sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+podman system migrate
+```
+
+### 2. Build the ISO
+
+```sh
+git clone https://github.com/jeffmarder/emergence.git
+cd emergence
+iso/build.sh
+```
+
+The result is `out/emergence-YYYYMMDD.iso` (today's date), with a checksum file next to it.
+To check that the file is intact:
+
+```sh
+cd out && sha256sum -c emergence-*.iso.sha256 && cd ..
+```
+
+Downloads stay cached in `work/`, so later builds are much faster. To free the space, delete it
+with `podman unshare rm -rf work` (some of its files belong to podman's subordinate IDs, so a
+plain `rm` can't remove them).
+
+### 3. Write it to the USB stick
+
+Write the ISO as a whole-disk image. Tools that copy files onto the stick instead (Ventoy, or
+Rufus in its "ISO mode") won't make it bootable.
+
+- **With a graphical tool:** GNOME Disks ("Restore Disk Image…" in the stick's menu), KDE's ISO
+  Image Writer, or Fedora Media Writer ("Select .iso file"). On Windows, Rufus works if you choose
+  **DD image mode** when it asks.
+- **From the command line:** plug in the stick and find its device name with `lsblk` (by its
+  size; for example `/dev/sdb`, not a partition like `/dev/sdb1`). Double-check it: `dd` erases
+  whatever device you give it, without asking.
+
+  ```sh
+  sudo dd if=out/emergence-YYYYMMDD.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  ```
+
+### 4. Boot the test machine from it
+
+- **Turn off Secure Boot** in the firmware settings (usually F2 or Del at power-on). The live ISO
+  and the installed system aren't set up for Secure Boot, so it would refuse to start them.
+- Open the **boot menu** (often F12, F11, F8 or Esc at power-on; it differs between makers) and
+  pick the USB stick's **UEFI** entry. There is no legacy BIOS boot.
+- Connect **network**: wired connects automatically. For Wi-Fi, press Ctrl+Q in the installer,
+  run `nmtui` to connect, then run `emergence` again.
+
+The installer starts on its own. Go through the settings, check the review screen, and type the
+disk's name to confirm. Nothing is written to the disk before that. When it's done, remove the
+stick and reboot into your new Gentoo system.
+
+If something goes wrong, see "Using it" below: a failed step can be retried, and
+`emergence rescue` gets you into an installed system from the stick. Most testing is in
+virtual machines, so a report of how it went on your machine, good or bad, is very welcome
+as a GitHub issue.
 
 ## Using it (on the live ISO)
 
@@ -261,7 +358,7 @@ uv run emergence --demo            # try the TUI safely: fake disks, dry-run ins
 uv run emergence plan vm/answers/kde-luks.toml
 ```
 
-- `iso/build.sh` builds the live ISO in a privileged podman container.
+- `iso/build.sh` builds the live ISO in a privileged podman container (see "Trying it on a real machine").
 
 ### Test VMs (`vm/emvm`)
 

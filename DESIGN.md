@@ -1,7 +1,7 @@
 # emergence — a Gentoo TUI installer that actually works
 
-Status (2026-12-01): the installer core, TUI, ISO build and VM harness work; installs have only
-run in QEMU. See "Not yet verified" at the end.
+Status: the installer core, TUI, ISO build and VM harness work. Installs are tested mostly in
+QEMU; emergence has also been installed on real hardware. See "Verification" at the end.
 
 ## Code map
 
@@ -24,12 +24,18 @@ run in QEMU. See "Not yet verified" at the end.
 
 ## Goals
 
+emergence is a shortcut past the low-level start of the Gentoo Handbook (partitioning, encryption,
+the stage3, Portage setup, the boot loader), not a remix. The result is a minimal, vanilla Gentoo
+system as close to the Handbook's as possible, with a working graphical desktop, network and
+browser, for the user to learn on and customize from there (see "Vanilla Gentoo"). Heavy
+install-time customization is outside that aim; a fork is the natural home for it.
+
 - Guided TUI install of Gentoo with good defaults and best practices, and a small set of meaningful choices.
 - Reliable: no runtime tool installation, no foreign live ISO, no version mismatches.
 - Fast: no compiling by default (official Gentoo binhost and `gentoo-kernel-bin`), with USE flags close to profile defaults.
   emergence is an easy installer, not a Gentoo customizer: prebuilt packages are the quickest way to a
   working system. Compiling is acceptable only for something that must be installed and has no prebuilt
-  alternative; an option that compiles is off by default and says so. Customizing (`~amd64`, a
+  alternative; an option that compiles says so, and is off by default unless a working system needs it. Customizing (`~amd64`, a
   source-built kernel, more compiled features) is for the user after first boot, not for the installer.
 - Btrfs with snapper snapshots of `/home` for everyday file recovery, and manual checkpoints of `/`
   (no bootable snapshots or rollback; see "Snapshots and recovery").
@@ -49,14 +55,21 @@ run in QEMU. See "Not yet verified" at the end.
 3. **Plan, then execute.**
    - The UI collects choices, and a pure function turns them into a `Plan`. The plan is unit-testable, shown for review before anything touches disk, and can be saved and loaded as TOML for unattended installs.
    - The executor runs the plan step by step. It logs every command to a file, and steps are idempotent or journaled so a failed install can resume. The log is copied into the installed system at `/var/log/emergence/`.
-4. **Testing.** Unit tests for plan generation, plus full installs in QEMU/OVMF in CI from a TOML answer file, covering KDE/GNOME/none × encrypted/unencrypted.
+4. **Testing.** Unit tests for plan generation, plus full installs in QEMU/OVMF from a TOML answer file (`vm/emvm test`), run by hand: there is no CI.
 
 ## Install pipeline (target system)
 
 1. Partition: GPT with a 1 GiB ESP (FAT32) and the rest as LUKS2 → btrfs, or plain btrfs.
-2. Create the btrfs layout (see below), extract a desktop-systemd stage3 into the initial root snapshot, and verify the GPG signature and checksums. Do not repeat gentoo-install's BLAKE2B/SHA512 DIGESTS bug.
+2. Create the btrfs layout (see below), extract the stage3 (`stage3-amd64-desktop-systemd`, or `stage3-amd64-systemd` without a desktop) into the initial root snapshot, and verify the GPG signature and checksums. Do not repeat gentoo-install's BLAKE2B/SHA512 DIGESTS bug.
 3. Portage: a snapshot of the `::gentoo` repo, the binhost in `binrepos.conf` (x86-64-v3 variant if the CPU supports it), `FEATURES="getbinpkg binpkg-request-signature"`, and `getuto`. Profile: `desktop/plasma/systemd`, `desktop/gnome/systemd`, or a plain systemd profile.
    - **USE policy:** match what the binhost was built with. Portage uses a binary package only if its USE flags exactly match one of the builds on the binhost. That includes USE_EXPAND variables such as `CPU_FLAGS_X86`, `VIDEO_CARDS` and `L10N`. The only deliberate base changes are `sys-apps/systemd boot cryptsetup` and `sys-kernel/installkernel dracut systemd-boot`, so systemd may be compiled once. A desktop gets USE beyond its profile only where emerge itself stops and asks for it, set to a build the binhost has (`DESKTOP_PACKAGE_USE` in `packages.py`). Today that is GNOME's `net-libs/ngtcp2 gnutls`: `gdm` pulls in `gnome-control-center`, which pulls in the binary `samba`, built against `ngtcp2[gnutls]`. The gnome profile leaves `gnutls` off, so without the line emerge fails with "there are no ebuilds built with USE flags to satisfy `>=net-libs/ngtcp2-1.12.0[gnutls]`". The binhost has ngtcp2 built both ways, so the line picks the other binary. See "Hardware detection and tuning" below.
+4. Packages:
+   - Kernel and boot: `gentoo-kernel-bin`, linux-firmware, sof-firmware, CPU microcode, `installkernel` with dracut.
+   - Filesystem and encryption: btrfs-progs, cryptsetup, snapper.
+   - Desktop and services: NetworkManager, PipeWire, Bluetooth, the chosen DE and display manager (SDDM or GDM), firefox-bin, Flatpak.
+   - Swap: zram-generator, with an optional swapfile in `@swap` for hibernation.
+5. System config: locale, keymap, timezone, hostname, a user in `wheel` with sudo, the **root account locked** (never left with an empty password), fstrim timer.
+6. Bootloader: systemd-boot, with kernels installed by installkernel/kernel-install.
 
 ## Hardware detection and tuning (`hw.py`, `tuning.py`)
 
@@ -66,6 +79,7 @@ Detection reads `/proc` and `/sys` (testable against a fake root):
 - virtualization, from DMI strings and the `hypervisor` flag
 - laptop: DMI chassis type or a non-peripheral battery
 - Bluetooth adapter and Wi-Fi
+- fingerprint reader (USB devices from the vendors libfprint supports)
 
 `emergence hardware` prints the result and the settings it leads to. The TUI shows it under "Hardware" in the settings menu.
 
@@ -88,7 +102,8 @@ Facts measured from the binhost `Packages` index (2026-11-29) that drive the def
 | Intel VA-API | on with Intel graphics on desktops | compiles locally (~5 min) |
 | Laptop | power-profiles-daemon (+ thermald on Intel) when a laptop is detected | none |
 | Bluetooth | bluez + service when an adapter is present (desktops) | none |
-| Printing | CUPS (`cups.socket`) on desktops | none |
+| Printing | CUPS (`cups.socket`), avahi and nss-mdns for network printers and `.local` names, on desktops | none |
+| Fingerprint | fprintd, off by default, offered when a reader is detected | none |
 | VM guest | qemu-guest-agent (+ spice-vdagent on desktops); open-vm-tools on VMware | open-vm-tools compiles |
 | Wi-Fi | wireless-regdb when Wi-Fi is present | none |
 
@@ -98,13 +113,6 @@ Facts measured from the binhost `Packages` index (2026-11-29) that drive the def
 - The end of `make.conf` lists the tuned values and the steps: uncomment them, optionally comment out `getbinpkg`, then `emerge --emptytree @world`. Everything appended after `MAKEOPTS` is a comment, so nothing changes until the user acts.
 
 Every setting is `auto` in `[tuning]` by default, so a saved config adapts to the machine. `build_plan()` resolves `auto` from the `Hardware` it is given and stays pure. `TuningError` refuses impossible combinations, such as the v3 binhost on a pre-v3 CPU.
-4. Packages:
-   - Kernel and boot: `gentoo-kernel-bin`, linux-firmware, sof-firmware, CPU microcode, `installkernel` with dracut.
-   - Filesystem and encryption: btrfs-progs, cryptsetup, snapper.
-   - Desktop and services: NetworkManager, PipeWire, Bluetooth, the chosen DE and display manager (SDDM or GDM), firefox-bin, Flatpak.
-   - Swap: zram-generator, with an optional swapfile in `@swap` for hibernation.
-5. System config: locale, keymap, timezone, hostname, a user in `wheel` with sudo, the **root account locked** (never left with an empty password), fstrim timer.
-6. Bootloader: systemd-boot, with kernels installed by installkernel/kernel-install.
 
 ## Btrfs layout (openSUSE-style)
 
@@ -222,8 +230,8 @@ Verified 2026-12-01 in QEMU (snapper 0.13.1, kernel 6.18.65, fresh installs from
 - Migration of an older install was simulated on a fresh one (old root config put back by
   hand), not run on a real older install.
 
-Not yet verified: Btrfs Assistant's GUI on GNOME (only its helper and polkit were checked);
-bare metal; a real kernel update (only an older kernel was added); a real older install migrated.
+Not yet verified: Btrfs Assistant's GUI on GNOME (only its helper and polkit were checked); a
+real kernel update (only an older kernel was added); a real older install migrated.
 
 ## Vanilla Gentoo
 
@@ -328,6 +336,8 @@ while gitweb was down.
   package compiles, the log pane follows its `build.log` in the target (`b` switches back). After
   3 minutes with no output, busy process, download or disk write it says the install may be
   stuck. emerge's `>>> Jobs:` status lines are left out of the log pane (they stay in the file).
+- **When a step fails**, S opens a shell (in the new system once it exists) to fix the problem and
+  R retries from the failed step, as `emergence install --resume` does from the command line.
 - Each editor (`tui/editors.py`) reuses `config.validate()` for its section. Esc restores the config
   as it was when the editor opened, since a failed save has already written into it.
 - **Keyboard comes first.** The LUKS passphrase is typed at boot with the chosen console keymap
@@ -381,8 +391,7 @@ while gitweb was down.
 - Boot order uses `bootindex` (ISO first in `live` mode), which OVMF honours even after an install adds its own boot entry.
 - The test disk is the only virtio-blk device, so it is always `/dev/vda` (as the answer files expect).
 - `test` = reset + unattended install + `boot_check.py`, which boots the installed disk on the serial console, types the LUKS passphrase from the answers file and passes on a login prompt.
-- Smoke-tested on the dev machine with a dummy ISO (devices, 9p shares, boot order, serial logging, snapshots). Not yet run against a real ISO.
-- CI rebuilds the ISO roughly monthly.
+- After the boot check, `test` and `check` log in and run a script from `vm/checks/` as root (see "Snapshots and recovery" for what `snapshots.sh` covers).
 
 ## Lessons from oddlama/gentoo-install (MIT)
 
@@ -397,21 +406,30 @@ Its bugs, which we must not repeat:
 - Bash dynamic scoping caused a leaked global `$id` to be used for the LUKS header backup name.
 - The root password is left empty if the user declines the final prompt. No microcode is installed.
 
-## Not yet verified (check during the first VM runs)
+## Verification
+
+Testing is mostly in QEMU/OVMF, through `vm/emvm`. emergence also sets up test VMs for other
+projects, so VM installs run regularly. It has also been installed on real hardware.
 
 Verified 2026-11-29: the ISO boots in OVMF as a CD and as a USB disk; dmsquash-live with overlayfs reaches the root autologin; 9p (dev mode) and the virtio-serial log mirror work in the live system.
 
 Verified 2026-11-30: the TUI on tty1 of the live ISO (dev mode), every screen through a demo dry-run install, with the default VGA palette and with the vtrgb palette loaded by hand. Then with a rebuilt ISO: the palette loads at boot, htop runs on tty2, the log on tty3 and shells on tty4+; two real KDE + LUKS installs through the TUI (about 21 minutes each in an 8-CPU VM) with the activity panel following the mesa build (`cc1plus ×7`, its build log) and the kernel console level kept at 3.
 
-- `bootctl install` inside the chroot creates the EFI boot entry.
-- installkernel with `systemd-boot` writes `/efi/<machine-id>/<kver>/{linux,initrd}` and a loader entry (the install now fails if no entry exists).
-- `systemctl preset-all` in the chroot.
-- The x86-64-v3 binhost covers the desktop package sets, and how much compiles locally (systemd at least).
-- Gentoo's snapper reads `SNAPPER_CONFIGS` from `/etc/conf.d/snapper`.
+Verified 2026-12-01: KDE, GNOME and no-desktop LUKS installs boot and pass `vm/checks/snapshots.sh`.
+That covers `bootctl install` and the boot entry, installkernel's loader entries (one per kernel),
+`systemctl preset-all` in the chroot, and snapper reading `SNAPPER_CONFIGS` from
+`/etc/conf.d/snapper`. Details under "Snapshots and recovery".
+
+Not yet verified:
+- Wider real hardware coverage: other vendors, NVIDIA, GNOME, Wi-Fi-only installs.
+- How much of each desktop's package set compiles locally with the x86-64-v3 binhost (systemd,
+  mesa with VIDEO_CARDS changes and Btrfs Assistant are known to).
+- The Extras, printing, SSH and static address (`vm/checks/setup.sh`): no run recorded yet.
+- Btrfs Assistant's GUI on GNOME, a real kernel update, and migrating a real older install (see
+  "Snapshots and recovery").
 
 ## Open questions
 
-- NVIDIA: offer `nvidia-drivers` as an option? Its kernel modules are rebuilt for each kernel.
-- A network setup screen in the TUI (currently: wired is automatic, Wi-Fi via `nmtui`).
+- Wi-Fi setup in the TUI (currently: wired is automatic or a static address in the Network section; Wi-Fi via `nmtui` on the live ISO).
 - Dual-boot and "use free space" partitioning (v2).
 - Secure Boot (gentoo-kernel-bin is signed; the locally built initramfs would need signing, e.g. as a UKI).
