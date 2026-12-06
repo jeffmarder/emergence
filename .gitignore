@@ -12,3 +12,6 @@ build/
 *.iso
 *.qcow2
 *.img
+
+# Notes between the developer and their coding agent (not published)
+docs/private/

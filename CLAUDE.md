@@ -3,6 +3,24 @@
 A guided TUI installer for Gentoo (Python, Textual). Read DESIGN.md before changing behaviour: it
 has the code map and the reasons behind each choice. CONTRIBUTING.md has the rules for what fits.
 
+## Session notes
+
+`docs/private/` is gitignored: notes between the maintainer and their coding agent. If it
+exists:
+
+- **Starting a session:** read `docs/private/handoff.md` first. It is the starting prompt for
+  a fresh session: where things stand, what to do first, the test environment.
+- **Sprints:** work that spans more than one session gets a doc in `docs/private/sprints/`:
+  goal, decisions, and a checklist. Tick items as they're done and record decisions as
+  they're made. When a sprint is finished, move it to `docs/private/sprints/archive/` and
+  carry anything left open to the next sprint or the handoff's open items. The sprints'
+  `README.md` lists the active ones.
+- **Ending a session** (or before the context is cleared): rewrite the handoff so a fresh
+  session can start from it alone. Current state first, settled decisions, what's next.
+  Leave history to Git and the sprint archive.
+
+Nothing from `docs/private/` belongs in a commit, a public doc or a commit message.
+
 ## Commands
 
 ```sh
