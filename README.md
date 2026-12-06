@@ -1,7 +1,7 @@
 # emergence
 
 A guided TUI installer for Gentoo Linux that aims to just work: pick a disk, a desktop and a
-few basics, review the plan, install.
+few basics, review the plan, install. It's designed specifically to get you up and running quickly so that you can start with a working desktop, network, sound and browser. It's a minimal system so you will want to continue with the Gentoo Handbook from there. It takes about 20 minutes for a KDE desktop on my hardware.
 
 It skips the low-level start of the Handbook (partitioning, encryption, the stage3, the boot
 loader) and leaves you with a minimal, vanilla Gentoo system with a working desktop, network
