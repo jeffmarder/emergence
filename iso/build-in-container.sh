@@ -142,5 +142,6 @@ xorriso -as mkisofs -iso-level 3 -full-iso9660-filenames -joliet -rational-rock 
 	-e /boot/efiboot.img -no-emul-boot \
 	-efi-boot-part --efi-boot-image --protective-msdos-label \
 	-output "$iso" "$STAGING" /boot/efiboot.img="$WORK/efiboot.img"
-sha256sum "$iso" > "$iso.sha256"
+# Bare file name, so `sha256sum -c` works from out/ on the host.
+(cd "$OUT" && sha256sum "${iso##*/}" > "${iso##*/}.sha256")
 log "Done: $iso"
