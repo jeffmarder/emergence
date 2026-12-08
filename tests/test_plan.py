@@ -153,6 +153,19 @@ def test_microcode_and_binhost_follow_host():
     assert "/x86-64/" in files(amd)[binrepos].content and "x86-64-v3" not in files(amd)[binrepos].content
 
 
+def test_signatures_verified_per_binhost_not_for_local_builds():
+    """Regression: FEATURES=binpkg-request-signature demands a signature on every binary package,
+    so the user's own FEATURES=buildpkg binaries were refused ("GnuPG verification failed").
+    Each binhost has verify-signature = true instead, which Portage applies per repository."""
+    plan = build_plan(cfg_for(), INTEL_V3)
+    make_conf = files(plan)[L.TARGET + "/etc/portage/make.conf"].content
+    assert "getbinpkg" in make_conf
+    assert "binpkg-request-signature" not in make_conf
+    binrepos = files(plan)[L.TARGET + "/etc/portage/binrepos.conf/gentoo.conf"].content
+    sections = binrepos.count("[")
+    assert sections == 2 and binrepos.count("verify-signature = true") == sections
+
+
 def test_binhost_override():
     cfg = cfg_for()
     cfg.portage.binhost = C.Binhost.X86_64

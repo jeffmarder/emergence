@@ -61,7 +61,7 @@ install-time customization is outside that aim; a fork is the natural home for i
 
 1. Partition: GPT with a 1 GiB ESP (FAT32) and the rest as LUKS2 → btrfs, or plain btrfs.
 2. Create the btrfs layout (see below), extract the stage3 (`stage3-amd64-desktop-systemd`, or `stage3-amd64-systemd` without a desktop) into the initial root snapshot, and verify the GPG signature and checksums. Do not repeat gentoo-install's BLAKE2B/SHA512 DIGESTS bug.
-3. Portage: a snapshot of the `::gentoo` repo, the binhost in `binrepos.conf` (x86-64-v3 variant if the CPU supports it), `FEATURES="getbinpkg binpkg-request-signature"`, and `getuto`. Profile: `desktop/plasma/systemd`, `desktop/gnome/systemd`, or a plain systemd profile.
+3. Portage: a snapshot of the `::gentoo` repo, the binhost in `binrepos.conf` (x86-64-v3 variant if the CPU supports it), `FEATURES="getbinpkg"` with `verify-signature = true` on each binhost, and `getuto`. Profile: `desktop/plasma/systemd`, `desktop/gnome/systemd`, or a plain systemd profile.
    - **USE policy:** match what the binhost was built with. Portage uses a binary package only if its USE flags exactly match one of the builds on the binhost. That includes USE_EXPAND variables such as `CPU_FLAGS_X86`, `VIDEO_CARDS` and `L10N`. The only deliberate base changes are `sys-apps/systemd boot cryptsetup` and `sys-kernel/installkernel dracut systemd-boot`, so systemd may be compiled once. A desktop gets USE beyond its profile only where emerge itself stops and asks for it, set to a build the binhost has (`DESKTOP_PACKAGE_USE` in `packages.py`). Today that is GNOME's `net-libs/ngtcp2 gnutls`: `gdm` pulls in `gnome-control-center`, which pulls in the binary `samba`, built against `ngtcp2[gnutls]`. The gnome profile leaves `gnutls` off, so without the line emerge fails with "there are no ebuilds built with USE flags to satisfy `>=net-libs/ngtcp2-1.12.0[gnutls]`". The binhost has ngtcp2 built both ways, so the line picks the other binary. See "Hardware detection and tuning" below.
 4. Packages:
    - Kernel and boot: `gentoo-kernel-bin`, linux-firmware, sof-firmware, CPU microcode, `installkernel` with dracut.
@@ -296,7 +296,7 @@ Found by VM tests and fixed (not Handbook issues, but install-time pitfalls):
 
 Already matched: GPT/UEFI with the ESP at `/efi`, FAT32; stage3 GPG verification and tar flags;
 `COMMON_FLAGS="-march=native -O2 -pipe"`, RUSTFLAGS, MAKEOPTS jobs = min(threads, RAM/2 GiB); the
-chroot mounts; `emerge-webrsync`; getuto and `binpkg-request-signature`; the `ACCEPT_LICENSE` value;
+chroot mounts; `emerge-webrsync`; getuto and `verify-signature = true`; the `ACCEPT_LICENSE` value;
 `emerge -uDN --getbinpkg @world`; timezone and locale setup; linux-firmware, sof-firmware and
 microcode; `systemd[boot]` and `bootctl install`; journald, timers, timesyncd, bash-completion and the
 filesystem tools; a `wheel` user with sudo and `passwd -l root`; the stage3 tarball removed.
@@ -313,6 +313,15 @@ Deliberate deviations:
   covers both as options). The files are written directly instead of with `systemd-firstboot`, with
   the same result.
 - `emerge-webrsync` only (no `emerge --sync`), and news items are left for the user to read.
+- **No `FEATURES=binpkg-request-signature`** (the Handbook sets it beside `verify-signature = true`
+  in binrepos.conf). It demands a signature on every binary package, the user's own included, so
+  `FEATURES=buildpkg` or `emerge --buildpkg` failed on the first package: "binpkg appears
+  unsigned", "GnuPG verification failed". Since Portage 3.0.74 `verify-signature` applies per
+  binary repository and overrides FEATURES when set, and the trust helper (getuto) runs when any
+  repository has it (Portage 3.0.83, `gpkg.py`, `dbapi/bintree.py`); the Gentoo news item
+  2026-05-03-portage-binpkg-changes says the feature is no longer needed for the official binhost.
+  Packages from a binhost are still verified: checked in a VM, where a test binhost serving an
+  unsigned package was refused and a locally built package installed.
 - **User services:** `systemctl preset-all` only applies presets to system units, so PipeWire's
   user units (`pipewire.socket`, `pipewire-pulse.socket`, `wireplumber.service`) were never enabled
   and desktops had no sound. With a desktop they are enabled for all users

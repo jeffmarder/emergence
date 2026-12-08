@@ -207,8 +207,9 @@ class Resolved:
         return f"""
 # Accept free software plus redistributable firmware/binaries (linux-firmware, microcode).
 ACCEPT_LICENSE="-* @FREE @BINARY-REDISTRIBUTABLE"
-# Signed binary packages from the Gentoo binhost ({self.binhost}, see binrepos.conf).
-FEATURES="${{FEATURES}} getbinpkg binpkg-request-signature"
+# Binary packages from the Gentoo binhost ({self.binhost}). Their signatures are checked per
+# binhost (verify-signature in binrepos.conf), so packages you build yourself need none.
+FEATURES="${{FEATURES}} getbinpkg"
 
 # dist-kernel: rebuild external kernel modules and the initramfs on kernel upgrades.
 # networkmanager: NetworkManager integration. (The binhost builds with both enabled.)
