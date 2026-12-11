@@ -265,6 +265,30 @@ Three different things, for three different jobs:
 | **System checkpoints** | optional copies of `/` that you take by hand | a change to `/etc` you want to compare or undo by hand |
 | **Backups** | copies on another device (your job) | a dead disk, theft, a damaged filesystem |
 
+**How the disk is laid out.** The root partition holds one btrfs filesystem, divided into
+subvolumes. A snapshot copies one subvolume and never the subvolumes inside it or beside it, so
+the layout decides what each kind of snapshot holds:
+
+| Subvolume | Mounted at | Snapshotted | Why it's separate |
+|---|---|---|---|
+| `@/.snapshots/1/snapshot` | `/` | by hand (checkpoints) | the installed system: everything Portage installs, and its records of it |
+| `@/.snapshots` | `/.snapshots` | no | where the checkpoints of `/` are kept |
+| `@home` | `/home` | hourly | your files |
+| `@home/<you>/.cache` | `~/.cache` | no | caches change all the time and are rebuilt when missing |
+| `@var_log` | `/var/log` | no | logs should stay complete whatever you copy back from a checkpoint |
+| `@var_tmp` | `/var/tmp` | no | Portage builds packages there |
+| `@distfiles`, `@binpkgs` | `/var/cache/distfiles`, `/var/cache/binpkgs` | no | downloads and binary packages, fetched again when needed |
+| `@repos` | `/var/db/repos` | no | the Gentoo repository, synced from the network |
+| `@flatpak` | `/var/lib/flatpak` | no | desktops: Flatpak apps and their runtimes are updated by Flatpak, not Portage |
+| `@swap` | `/swap` | no | only with a swapfile: btrfs can't snapshot a subvolume holding an active one |
+
+The rule behind it: what belongs to the installed system stays in `/`, so that a checkpoint holds
+all of it from the same moment. That includes Portage's records (`/var/db/pkg`, the world file in
+`/var/lib/portage`, `/var/cache/edb`), `/opt`, where Portage installs too, and `/usr/local`, whose
+programs are built against `/usr`. Data that stands on its own gets its own subvolume.
+`/` has no `subvol=` in `/etc/fstab`: it is the btrfs default subvolume
+(`sudo btrfs subvolume get-default /` shows which).
+
 **Home snapshots.** snapper snapshots `/home` every hour and keeps 24 hourly, 7 daily, 4 weekly
 and 3 monthly ones, deleting older ones automatically. That is a count, not a disk-space limit
 (see "Disk space"). They are in `/home/.snapshots`, which only root can open, so getting a file
@@ -331,7 +355,7 @@ no snapshot can bring back an old kernel. What Gentoo does with them (checked in
 
 **Disk space.** Snapshots share unchanged data with your files and only take space for what has
 changed or been deleted since they were taken. Big files that change or get deleted (VM images,
-game libraries, caches, downloaded models) can stay in snapshots for up to 3 months. snapper
+game libraries, downloaded models) can stay in snapshots for up to 3 months. snapper
 does not clean up by space here (that needs btrfs quotas, which are off), so if the disk fills,
 delete snapshots: `sudo snapper -c home delete 10-20`. A directory that is its own btrfs subvolume
 is not part of `/home` snapshots (snapshots don't include nested subvolumes). The installer makes
