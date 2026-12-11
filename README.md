@@ -271,7 +271,7 @@ the layout decides what each kind of snapshot holds:
 
 | Subvolume | Mounted at | Snapshotted | Why it's separate |
 |---|---|---|---|
-| `@/.snapshots/1/snapshot` | `/` | by hand (checkpoints) | the installed system: everything Portage installs, and its records of it |
+| `@/.snapshots/1/snapshot` | `/` | only when you take a checkpoint | the system itself: programs, `/etc`, and Portage's list of what is installed |
 | `@/.snapshots` | `/.snapshots` | no | where the checkpoints of `/` are kept |
 | `@home` | `/home` | hourly | your files |
 | `@home/<you>/.cache` | `~/.cache` | no | caches change all the time and are rebuilt when missing |
@@ -281,6 +281,9 @@ the layout decides what each kind of snapshot holds:
 | `@repos` | `/var/db/repos` | no | the Gentoo repository, synced from the network |
 | `@flatpak` | `/var/lib/flatpak` | no | desktops: Flatpak apps and their runtimes are updated by Flatpak, not Portage |
 | `@swap` | `/swap` | no | only with a swapfile: btrfs can't snapshot a subvolume holding an active one |
+
+The odd name of the first row comes from snapper: the running system counts as snapshot 1, the
+first entry in `sudo snapper -c root list`.
 
 The rule behind it: what belongs to the installed system stays in `/`, so that a checkpoint holds
 all of it from the same moment. That includes Portage's records (`/var/db/pkg`, the world file in
