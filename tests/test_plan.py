@@ -86,6 +86,56 @@ def test_root_is_default_subvolume_snapshot_1():
     assert "<num>1</num>" in info and "@@NOW_UTC@@" in info
 
 
+def test_fstab_comment_names_no_snapshot():
+    """After a rollback / is another snapshot: the comment must not name snapshot 1."""
+    fstab = files(build_plan(cfg_for(), INTEL_V3))[L.TARGET + "/etc/fstab"].content
+    comments = [ln for ln in fstab.splitlines() if ln.startswith("#")]
+    assert comments and not any(".snapshots/" in ln for ln in comments)
+
+
+def fstab_mountpoints(plan):
+    fstab = files(plan)[L.TARGET + "/etc/fstab"].content
+    return [ln.split()[1] for ln in fstab.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def test_flatpak_gets_its_own_subvolume_when_installed():
+    for desktop in C.Desktop:
+        plan = build_plan(cfg_for(desktop=desktop), INTEL_V3)
+        argvs = [a.argv for a in runs(plan)]
+        installs_flatpak = any("sys-apps/flatpak" in a for a in argvs)
+        assert installs_flatpak == (desktop is not C.Desktop.NONE)
+        created = ("btrfs", "subvolume", "create", f"{L.TOPLEVEL_MNT}/@flatpak") in argvs
+        mounted = any(a[0] == "mount" and a[-1] == L.TARGET + "/var/lib/flatpak"
+                      and "subvol=/@flatpak" in a[2] for a in argvs)
+        in_fstab = "/var/lib/flatpak" in fstab_mountpoints(plan)
+        assert created == mounted == in_fstab == installs_flatpak, desktop
+
+
+def test_portage_paths_stay_in_the_root_subvolume():
+    """Nothing Portage depends on is split off from / (nor a directory above it, like /var/lib)."""
+    assert {"/var/db/pkg", "/var/lib/portage", "/var/cache/edb", "/opt", "/usr/local"} <= set(L.ROOT_ONLY_PATHS)
+    for desktop in (C.Desktop.KDE, C.Desktop.NONE):
+        mountpoints = fstab_mountpoints(build_plan(cfg_for(desktop=desktop, swap=4), INTEL_V3))
+        mountpoints += [sv.mountpoint for sv in L.subvolumes(swap=True, flatpak=True)]
+        for mp in set(mountpoints) - {"/", "none"}:
+            for path in L.ROOT_ONLY_PATHS:
+                assert not (path == mp or path.startswith(mp + "/") or mp.startswith(path + "/")), (mp, path)
+
+
+def test_user_cache_is_a_nested_subvolume():
+    plan = build_plan(cfg_for(), INTEL_V3)
+    users = next(s for s in plan.steps if s.id == "users")
+    acts = [a for a in users.actions if isinstance(a, Run)]
+    argvs = [a.argv for a in acts]
+    cache = "/home/alice/.cache"
+    create = argvs.index(("btrfs", "subvolume", "create", L.TARGET + cache))
+    assert create > next(i for i, a in enumerate(argvs) if "useradd" in a)  # the home exists by then
+    assert argvs[create + 1][-2:] == ("alice:alice", cache)
+    assert argvs[create + 2][-2:] == ("700", cache)
+    assert not any(cache in mp for mp in fstab_mountpoints(plan))  # nested in @home, no mount of its own
+    assert acts[create].unless == ("test", "-e", L.TARGET + cache)  # safe to run again on --resume
+
+
 def test_cmdline_has_no_rootflags():
     cmdline = files(build_plan(cfg_for(), INTEL_V3))[L.TARGET + "/etc/kernel/cmdline"].content
     assert "rootflags" not in cmdline

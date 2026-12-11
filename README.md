@@ -304,7 +304,8 @@ sudo snapper -c root status 5..0          # what changed since checkpoint 5
 sudo snapper -c root delete 5
 ```
 
-A checkpoint is a read-only copy of `/` without `/home`, `/var/log`, the Portage tree and caches.
+A checkpoint is a read-only copy of `/` without `/home`, `/var/log`, the Portage tree, caches
+and Flatpak apps (`/var/lib/flatpak` is a subvolume of its own on desktops).
 Use it to see what changed and to copy single files back (`/.snapshots/5/snapshot/etc/...`). It
 is not a bootable or atomic system restore: it is not guaranteed to be consistent, it does not
 include the kernels, and restoring all of `/` from one is expert recovery work, done offline from
@@ -333,8 +334,34 @@ changed or been deleted since they were taken. Big files that change or get dele
 game libraries, caches, downloaded models) can stay in snapshots for up to 3 months. snapper
 does not clean up by space here (that needs btrfs quotas, which are off), so if the disk fills,
 delete snapshots: `sudo snapper -c home delete 10-20`. A directory that is its own btrfs subvolume
-is not part of `/home` snapshots (snapshots don't include nested subvolumes), so
-`btrfs subvolume create ~/VMs` on an empty path is a deliberate way to keep big data out of them.
+is not part of `/home` snapshots (snapshots don't include nested subvolumes). The installer makes
+your `~/.cache` one, so caches stay out of them, and `btrfs subvolume create ~/VMs` on an empty
+path is a deliberate way to keep big data of your own out too. For a user you add later, create
+their cache before they first log in:
+
+```sh
+sudo btrfs subvolume create /home/bob/.cache
+sudo chown bob:bob /home/bob/.cache && sudo chmod 700 /home/bob/.cache
+```
+
+Container and VM storage you install later (podman's `/var/lib/containers`, libvirt's
+`/var/lib/libvirt/images`) would be in every system checkpoint. To keep it out, give it a
+subvolume of its own before first use, next to the installer's:
+
+```sh
+sudo mount -o subvolid=5 UUID=$(findmnt -no UUID /) /mnt       # the top of the btrfs filesystem
+sudo btrfs subvolume create /mnt/@containers
+sudo umount /mnt
+echo "UUID=$(findmnt -no UUID /)  /var/lib/containers  btrfs  noatime,compress=zstd:1,subvol=/@containers  0 0" \
+  | sudo tee -a /etc/fstab
+sudo mkdir -p /var/lib/containers && sudo systemctl daemon-reload && sudo mount /var/lib/containers
+```
+
+For VM images, also run `sudo chattr +C /mnt/@libvirt_images` right after creating it: VM images
+are rewritten in place, and copy-on-write off avoids fragmenting them (such files lose btrfs
+checksums and compression). Never give a subvolume of its own to all of `/var/lib` or
+`/var/cache`, or to `/opt` or `/usr/local`: Portage keeps its records there or installs there, and
+they must stay in step with the rest of `/`.
 
 **Backups.** Snapshots are on the same disk as your files. They don't help if the disk dies, is
 lost, or the filesystem is damaged. Keep backups somewhere else.

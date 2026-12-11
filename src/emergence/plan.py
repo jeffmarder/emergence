@@ -211,6 +211,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
     rootdev = f"/dev/mapper/{L.LUKS_NAME}" if encrypt else root_part
     swap = cfg.disk.swapfile_gib > 0
     desktop = cfg.desktop
+    flatpak = desktop is not Desktop.NONE  # sys-apps/flatpak comes with every desktop
     steps: list[Step] = []
 
     steps.append(Step("preflight", "Check the live environment", [
@@ -275,7 +276,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
             L.snapper_info_xml(1, "first root filesystem", "@@NOW_UTC@@"),
         ),
     ]
-    for sv in L.subvolumes(swap):
+    for sv in L.subvolumes(swap=swap, flatpak=flatpak):
         if sv.name == L.SNAPSHOTS_SUBVOL:
             continue
         sv_actions.append(run("btrfs", "subvolume", "create", f"{top}/{sv.name}"))
@@ -295,7 +296,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         run("mount", "-o", L.BTRFS_OPTS, rootdev, L.TARGET,
             unless=("findmnt", "--source", rootdev, "--mountpoint", L.TARGET)),
     ]
-    for sv in L.subvolumes(swap):
+    for sv in L.subvolumes(swap=swap, flatpak=flatpak):
         mp = t(sv.mountpoint)
         mounts += [
             run("mkdir", "-p", mp),
@@ -361,7 +362,7 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
         WriteFile(t("/etc/vconsole.conf"), f"KEYMAP={s.keymap}\n"),
         WriteFile(t("/etc/hostname"), f"{s.hostname}\n"),
         Symlink(f"../usr/share/zoneinfo/{s.timezone}", t("/etc/localtime")),
-        WriteFile(t("/etc/fstab"), L.fstab(swap)),
+        WriteFile(t("/etc/fstab"), L.fstab(swap=swap, flatpak=flatpak)),
     ]
     if desktop is not Desktop.NONE:
         sysconf.append(WriteFile(
@@ -432,8 +433,15 @@ def build_plan(cfg: InstallConfig, hw: Hardware) -> Plan:
     ]
     if desktop is not Desktop.NONE:  # polkit comes with the desktops
         user_actions.append(WriteFile(t(F.POLKIT_ADMIN_RULE_PATH), F.POLKIT_ADMIN_RULE))
-    # What was set up and how to undo it, plus first steps (owned by the user).
     home = f"/home/{u.username}"
+    cache = f"{home}/{L.USER_CACHE_DIR}"
+    user_actions += [
+        # Nested in @home, so /home snapshots leave the cache out (see layout.USER_CACHE_DIR).
+        run("btrfs", "subvolume", "create", t(cache), unless=("test", "-e", t(cache))),
+        chroot("chown", f"{u.username}:{u.username}", cache),
+        chroot("chmod", "700", cache),
+    ]
+    # What was set up and how to undo it, plus first steps (owned by the user).
     user_actions += [
         WriteFile(t(f"{home}/{NS.NAME}"), NS.next_steps(cfg, tun)),
         chroot("chown", f"{u.username}:{u.username}", f"{home}/{NS.NAME}"),

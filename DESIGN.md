@@ -122,11 +122,13 @@ Every setting is `auto` in `[tuning]` by default, so a saved config adapts to th
 @/.snapshots/1/snapshot   → /             (selected via `btrfs subvolume set-default`)
 @home                     → /home
 @home/.snapshots          → /home/.snapshots  (created by `snapper create-config /home`)
+@home/<user>/.cache       (nested, no mount of its own: left out of /home snapshots)
 @var_log                  → /var/log
 @var_tmp                  → /var/tmp      (portage build dir; excluded from snapshots)
 @distfiles                → /var/cache/distfiles
 @binpkgs                  → /var/cache/binpkgs
 @repos                    → /var/db/repos
+@flatpak                  → /var/lib/flatpak  (with a desktop, which brings Flatpak)
 @swap                     → /swap         (optional, NOCOW swapfile)
 ```
 
@@ -134,7 +136,39 @@ Every setting is `auto` in `[tuning]` by default, so a saved config adapts to th
   for `snapper rollback`, which is no longer offered (see below). It stays: changing how `/` is
   found is a boot-chain change with nothing to gain, and snapper's root config expects
   `/.snapshots` to be a subvolume.
-- `/var/db/pkg` stays in the root subvolume with the rest of the installed system.
+- fstab's comment on `/` points to `btrfs subvolume get-default /` and names no snapshot: after
+  a `snapper rollback` by the user, `/` is another snapshot.
+- **What gets its own subvolume:** data that stands on its own and should not change or
+  disappear with `/`. **What stays in `/`:** whatever is built against `/usr` or that Portage
+  depends on, which must stay in step with the installed system. `layout.ROOT_ONLY_PATHS` lists
+  them, and `test_portage_paths_stay_in_the_root_subvolume` keeps every subvolume off them and off
+  the directories above them:
+  - `/var/db/pkg`, Portage's record of installed packages (`portage.const.VDB_PATH`);
+  - `/var/lib/portage`, the world file (`PRIVATE_PATH`, `WORLD_FILE`). So never all of
+    `/var/lib`: only a service's own directory, like Flatpak's;
+  - `/var/cache/edb`, the package counter and the `--resume` list (`CACHE_PATH`). So never all of
+    `/var/cache`: only distfiles and binpkgs;
+  - `/opt`, where Portage installs packages too (openSUSE leaves it out of snapshots; that is
+    wrong on Gentoo);
+  - `/usr/local`, since what is built there links against `/usr`.
+
+  The Portage paths were checked in Portage's `portage/const.py` (2026-12-10).
+- **`@flatpak`.** Flatpak apps bring their own runtimes and are updated by Flatpak, not Portage. In
+  `/` they are in every checkpoint, and each Flatpak update leaves the old runtimes held by the
+  checkpoints (a desktop with a few apps is several GB). Created only with a desktop:
+  `sys-apps/flatpak` comes with every desktop and only with one
+  (`test_flatpak_gets_its_own_subvolume_when_installed`).
+- **The user's `~/.cache` is a subvolume nested in `@home`.** A snapshot doesn't include nested
+  subvolumes, so `/home` snapshots get an empty directory there. Caches change all the time; in
+  `/home` the hourly snapshots would keep their old contents for up to 3 months (a desktop's
+  cache is easily several GB). Created in the users step after `useradd`, owned by the user,
+  mode 700; no fstab line (a nested subvolume is reached through its parent). Users added later
+  don't get one; README.md says how.
+- Container storage (`/var/lib/containers`) and libvirt images would get the same treatment, but
+  emergence installs neither: README.md says how for those who do.
+- Verified 2026-12-10: unit tests (`test_plan.py`), and `vm/emvm test vm/answers/kde-luks.toml`
+  with the layout checks in `vm/checks/snapshots.sh` (fstab comment, the paths above in `/`,
+  `~/.cache` a 700 subvolume left empty in a home snapshot, Flathub's remote in `@flatpak`): PASS.
 - Mount options: `noatime,compress=zstd:1`.
 
 ## Snapshots and recovery

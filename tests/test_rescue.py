@@ -37,10 +37,11 @@ def test_partition_names_match_the_installer():
 
 
 def test_mounts_follow_the_installed_fstab():
-    fstab = L.fstab(swap=True).replace(L.BTRFS_UUID, "abc").replace(L.ESP_UUID, "1234-ABCD")
+    fstab = L.fstab(swap=True, flatpak=True).replace(L.BTRFS_UUID, "abc").replace(L.ESP_UUID, "1234-ABCD")
     mounts = rescue.fstab_mounts(fstab)
     targets = [a.argv[-1] for a in mounts]
     assert L.TARGET + "/home" in targets and L.TARGET + "/efi" in targets
+    assert L.TARGET + "/var/lib/flatpak" in targets
     assert L.TARGET + "/" not in targets and not any("swap" in a.argv for a in mounts)
     home = next(a for a in mounts if a.argv[-1] == L.TARGET + "/home")
     assert home.argv[:6] == ("mount", "--types", "btrfs", "-o", f"{L.BTRFS_OPTS},subvol=/@home", "UUID=abc")

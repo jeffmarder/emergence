@@ -7,7 +7,7 @@
 #   vm/emvm test ANSWERS      fresh disk + unattended install + boot check (pass/fail)
 #   vm/emvm check ANSWERS [CHECK]  boot check only, on the existing test disk (pass/fail)
 #                             The boot check logs in and runs vm/checks/CHECK as root (default
-#                             snapshots.sh: snapshots, file recovery, permissions; kernels.sh:
+#                             snapshots.sh: layout, snapshots, file recovery, permissions; kernels.sh:
 #                             older kernels and depclean; both change the system. setup.sh:
 #                             the Extras, printing, SSH and static address; read-only).
 #   vm/emvm reset             delete the test disk and UEFI variables

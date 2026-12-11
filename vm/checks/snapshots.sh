@@ -76,6 +76,25 @@ for t in snapper-timeline.timer snapper-cleanup.timer; do
 done
 refuse "no portage hook for pre/post snapshots" grep -rqs snapper /etc/portage/bashrc
 
+echo "== layout: what is left out of snapshots, what stays in /"
+refuse "fstab's comment names no snapshot" sh -c "grep '^#' /etc/fstab | grep -q '\.snapshots/'"
+for p in /var/db/pkg /var/lib/portage /var/cache/edb /opt /usr/local; do
+	[[ -e $p ]] && equals "$p is in the root subvolume" "/" "$(findmnt -no TARGET -T "$p")"
+done
+equals "~/.cache is a subvolume" "256" "$(stat -c %i "$home/.cache")"
+equals "~/.cache is the user's, mode 700" "$user 700" "$(stat -c '%U %a' "$home/.cache")"
+runuser -u "$user" -- sh -c 'echo cached > ~/.cache/emvm-test'
+k=$(snapper -c home create --description 'emvm cache test' --print-number)
+equals "a home snapshot has ~/.cache empty" "" "$(ls -A "/home/.snapshots/$k/snapshot/$user/.cache")"
+rm -f "$home/.cache/emvm-test"
+snapper -c home delete "$k"
+if [[ -x /usr/bin/flatpak ]]; then
+	equals "/var/lib/flatpak is @flatpak" "/@flatpak" "$(findmnt -no FSROOT /var/lib/flatpak)"
+	check "Flathub remote is in it" sh -c "flatpak remotes --system --columns=name | grep -qx flathub"
+else
+	refuse "no @flatpak without Flatpak" findmnt /var/lib/flatpak
+fi
+
 echo "== timer: what snapper-timeline.timer runs"
 home_before=$(count home timeline) root_before=$(count root timeline)
 # --wait: the service is Type=simple, so a plain start returns before the snapshot exists
